@@ -1,12 +1,12 @@
 import { NextResponse } from 'next/server';
-import { PrismaClient } from '@prisma/client';
-
-// Use a dedicated client to avoid any global caching issues
-const db = new PrismaClient();
+import { prisma } from '@/lib/prisma';
+import { scrapeGoogleReviews } from '@/lib/reviewScraper';
+import { analyzeReviews } from '@/lib/reviewAnalyzer';
+import { analyzeSentiment } from '@/lib/sentimentEngine';
 
 export async function GET() {
     try {
-        const analyses = await db.reviewAnalysis.findMany({
+        const analyses = await prisma.reviewAnalysis.findMany({
             orderBy: { createdAt: 'desc' },
             select: {
                 id: true,
@@ -60,7 +60,7 @@ export async function POST(req: Request) {
 
             // Create entry
             await sendLog(`Creating analysis record for "${businessName}"...`);
-            const analysis = await db.reviewAnalysis.create({
+            const analysis = await prisma.reviewAnalysis.create({
                 data: {
                     businessName: businessName || 'Unknown Business',
                     businessUrl: url,
@@ -71,9 +71,17 @@ export async function POST(req: Request) {
                 },
             });
 
+            const runId = `${analysis.id}-run0`;
+            const runAt = new Date().toISOString();
+
+            // Set the initial currentRunId via raw SQL (Prisma client doesn't know this field)
+            await prisma.$executeRawUnsafe(
+                `UPDATE ReviewAnalysis SET currentRunId = ? WHERE id = ?`,
+                runId, analysis.id
+            );
+
             // Start scraping
             await sendLog(`Starting scrape for ${url}...`);
-            const { scrapeGoogleReviews } = await import('@/lib/reviewScraper');
 
             // Pass a progress callback that writes to the stream
             const onProgress = (msg: string) => sendLog(msg);
@@ -81,7 +89,7 @@ export async function POST(req: Request) {
             const { business, reviews } = await scrapeGoogleReviews(url, onProgress);
 
             await sendLog(`Scraped ${reviews.length} reviews. Saving to database...`);
-            await db.reviewAnalysis.update({
+            await prisma.reviewAnalysis.update({
                 where: { id: analysis.id },
                 data: {
                     businessName: business.name,
@@ -92,68 +100,67 @@ export async function POST(req: Request) {
                 },
             });
 
-            // Save reviews in chunks to report progress
-            const chunkSize = 100;
+            // Save reviews in chunks via raw SQL (runId/runAt are new fields)
+            const chunkSize = 50;
             for (let i = 0; i < reviews.length; i += chunkSize) {
                 const chunk = reviews.slice(i, i + chunkSize);
-                await db.review.createMany({
-                    data: chunk.map(r => ({
-                        analysisId: analysis.id,
-                        reviewerName: r.reviewerName,
-                        reviewerUrl: r.reviewerUrl,
-                        reviewImage: r.reviewImage,
-                        reviewCount: r.reviewCount,
-                        photoCount: r.photoCount,
-                        rating: r.rating,
-                        text: r.text,
-                        publishedDate: r.publishedDate,
-                        responseText: r.responseText,
-                        responseDate: r.responseDate,
-                    }))
-                });
+                for (const r of chunk) {
+                    await prisma.$executeRawUnsafe(
+                        `INSERT INTO Review (id, analysisId, runId, runAt, reviewerName, reviewerUrl, reviewImage, reviewCount, photoCount, rating, text, publishedDate, responseText, responseDate, sentimentScore, sentimentLabel, isLikelyFake, fakeScore)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL)`,
+                        `${analysis.id}-r0-${i + chunk.indexOf(r)}`,
+                        analysis.id, runId, runAt,
+                        r.reviewerName || '', r.reviewerUrl || null, r.reviewImage || null,
+                        r.reviewCount ?? null, r.photoCount ?? null, r.rating,
+                        r.text || null, r.publishedDate || null,
+                        r.responseText || null, r.responseDate || null
+                    );
+                }
                 await sendLog(`Saved ${Math.min(i + chunkSize, reviews.length)} / ${reviews.length} reviews...`);
             }
 
             await sendLog('Running 150+ metric deep analysis...');
-            const { analyzeReviews } = await import('@/lib/reviewAnalyzer');
             const analysisResult = analyzeReviews(reviews);
 
             // Sentiment enrichment
             await sendLog('Analyzing sentiment and fake patterns...');
-            const { analyzeSentiment } = await import('@/lib/sentimentEngine');
-            const dbReviews = await db.review.findMany({
+            const dbReviews = await prisma.review.findMany({
                 where: { analysisId: analysis.id },
                 select: { id: true, text: true, rating: true, reviewCount: true, photoCount: true }
             });
 
-            for (let i = 0; i < dbReviews.length; i++) {
-                const r = dbReviews[i];
-                const sent = analyzeSentiment(r.text, r.rating);
+            // Batch sentiment updates (50 per transaction) instead of 1-by-1
+            const SENTIMENT_BATCH_SIZE = 50;
+            for (let i = 0; i < dbReviews.length; i += SENTIMENT_BATCH_SIZE) {
+                const batch = dbReviews.slice(i, i + SENTIMENT_BATCH_SIZE);
+                const updates = batch.map(r => {
+                    const sent = analyzeSentiment(r.text, r.rating);
 
-                // Fake score calculation
-                let fakeScore = 0;
-                if (!r.text || r.text.length < 20) fakeScore += 15;
-                // if (!r.localGuideLevel) fakeScore += 10; // Removed: LG check unreliable without deep scrape
-                if (r.reviewCount !== undefined && r.reviewCount <= 1) fakeScore += 20;
-                if (!r.photoCount) fakeScore += 5;
-                if ((r.rating === 1 || r.rating === 5) && (!r.text || r.text.length < 30)) fakeScore += 10;
-                if (r.text && r.rating === 5 && sent.label === 'NEGATIVE') fakeScore += 15;
-                if (r.text && r.rating === 1 && sent.label === 'POSITIVE') fakeScore += 15;
+                    let fakeScore = 0;
+                    if (!r.text || r.text.length < 20) fakeScore += 15;
+                    if (r.reviewCount !== undefined && r.reviewCount <= 1) fakeScore += 20;
+                    if (!r.photoCount) fakeScore += 5;
+                    if ((r.rating === 1 || r.rating === 5) && (!r.text || r.text.length < 30)) fakeScore += 10;
+                    if (r.text && r.rating === 5 && sent.label === 'NEGATIVE') fakeScore += 15;
+                    if (r.text && r.rating === 1 && sent.label === 'POSITIVE') fakeScore += 15;
 
-                await db.review.update({
-                    where: { id: r.id },
-                    data: {
-                        sentimentScore: sent.compound,
-                        sentimentLabel: sent.label,
-                        fakeScore: Math.min(fakeScore, 100),
-                        isLikelyFake: fakeScore >= 50,
-                    },
+                    return prisma.review.update({
+                        where: { id: r.id },
+                        data: {
+                            sentimentScore: sent.compound,
+                            sentimentLabel: sent.label,
+                            fakeScore: Math.min(fakeScore, 100),
+                            isLikelyFake: fakeScore >= 50,
+                        },
+                    });
                 });
 
-                if (i % 200 === 0) await sendLog(`Analyzed ${i} / ${dbReviews.length} reviews...`);
+                await prisma.$transaction(updates);
+
+                if (i % 200 === 0) await sendLog(`Analyzed ${Math.min(i + SENTIMENT_BATCH_SIZE, dbReviews.length)} / ${dbReviews.length} reviews...`);
             }
 
-            await db.reviewAnalysis.update({
+            await prisma.reviewAnalysis.update({
                 where: { id: analysis.id },
                 data: {
                     analysisData: JSON.stringify(analysisResult),
