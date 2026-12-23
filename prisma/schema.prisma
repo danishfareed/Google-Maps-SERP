@@ -44,6 +44,7 @@ model Result {
   placeId      String?  // Google Place ID of the result (found business)
   cid          String?  // Google CID of the result
   topResults   String   // List of top 20 businesses found at this point (JSON string)
+  error        String?  // Set when the point could not be captured (rank is unknown, not "unranked")
   capturedAt   DateTime @default(now())
 
   @@index([scanId])
@@ -90,6 +91,8 @@ model SystemLog {
   source    String?  // e.g., "SCANNER", "PROXY_FETCHER", "API"
   details   String?  // JSON string for extra data
   createdAt DateTime @default(now())
+
+  @@index([createdAt])
 }
 
 model Webhook {

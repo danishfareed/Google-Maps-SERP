@@ -117,7 +117,7 @@ export function TrendChart({ keyword, businessName, currentScanId }: TrendChartP
                                 boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.1)'
                             }}
                             formatter={(value: number) => [`#${value.toFixed(1)}`, 'Avg Rank']}
-                            labelFormatter={(label) => new Date(label).toLocaleDateString('en-US', {
+                            labelFormatter={(label) => new Date(String(label)).toLocaleDateString('en-US', {
                                 weekday: 'short',
                                 month: 'short',
                                 day: 'numeric'

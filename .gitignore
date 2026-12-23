@@ -27,10 +27,12 @@ node_modules
 # Vercel
 .vercel
 
-# Prisma
+# Prisma / local databases (contain your own scan data - never commit)
 /src/generated/prisma
-/prisma/*.db
-/prisma/*.db-journal
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
 
 # Turbo
 .turbo
@@ -42,10 +44,14 @@ pleper_chrome_extension/
 # Electron build output
 /dist-electron/
 /electron/dist/
-tsconfig.tsbuildinfo
+*.tsbuildinfo
 
 # Test scripts
 test_maps.js
 
 # Claude
 CLAUDE.md
+
+# Local tooling state / debug dumps
+.omc/
+/response.json
