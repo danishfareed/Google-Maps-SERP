@@ -1,5 +1,9 @@
 @import "tailwindcss";
 
+@theme inline {
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+}
+
 :root {
   /* Enterprise Blue Theme (Stripe/Intercom style) */
   --background: 210 40% 98%;

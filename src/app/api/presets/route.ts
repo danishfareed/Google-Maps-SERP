@@ -14,9 +14,14 @@ export async function GET() {
     }
 }
 
+const inRange = (value: unknown, min: number, max: number) =>
+    value !== null && value !== '' && Number(value) >= min && Number(value) <= max;
+
 export async function POST(req: Request) {
+    const body = await req.json().catch(() => null);
+    if (!body) return NextResponse.json({ error: 'Request body must be JSON' }, { status: 400 });
+
     try {
-        const body = await req.json();
         const { name, centerLat, centerLng, radius, description, gridSize, shape, customPoints, locationName } = body;
 
         if (!name || typeof name !== 'string' || !name.trim()) {
@@ -24,6 +29,13 @@ export async function POST(req: Request) {
         }
         if (centerLat == null || centerLng == null || radius == null) {
             return NextResponse.json({ error: 'centerLat, centerLng, and radius are required' }, { status: 400 });
+        }
+
+        if (!inRange(centerLat, -90, 90) || !inRange(centerLng, -180, 180) || !inRange(radius, 0, 1000)) {
+            return NextResponse.json({ error: 'centerLat, centerLng and radius must be valid numbers' }, { status: 400 });
+        }
+        if (gridSize != null && !(inRange(gridSize, 1, 100) && Number.isInteger(Number(gridSize)))) {
+            return NextResponse.json({ error: 'gridSize must be a whole number from 1 to 100' }, { status: 400 });
         }
 
         const preset = await prisma.gridPreset.create({

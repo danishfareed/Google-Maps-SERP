@@ -1,611 +1,388 @@
-import ExcelJS from 'exceljs';
-
 /**
- * Review Intelligence Export Utilities
- * - Multi-tab XLSX with styled sheets
- * - Structured JSON export
- * - Visual infographic HTML (toon file)
+ * reviewExport.ts
+ *
+ * Review report as XLSX, CSV, JSON and PDF. The build* functions are pure, the export*
+ * functions save the result as a file from the browser.
  */
 
+import { loadBranding } from './branding';
+import type { Workbook, Worksheet } from 'exceljs';
+import { describeChange, newestFirst, reviewDate, reviewFlow, type ReportReview, type ReviewReport } from './reviewReport';
+
+const EXCEL_CELL_LIMIT = 32_767;
+const VIOLET = 'FF6D28D9';
+
 // ============================================================
-// XLSX EXPORT — Multi-tab workbook
+// CELL SAFETY
 // ============================================================
-export async function exportReviewsToXLSX(data: any) {
+
+/** Characters that XML cannot carry, and texts longer than Excel accepts. */
+export function excelText(value: string | null | undefined): string {
+    const clean = (value || '').toWellFormed().replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '');
+    return clean.length <= EXCEL_CELL_LIMIT ? clean : `${clean.slice(0, EXCEL_CELL_LIMIT - 20).toWellFormed()}... [shortened]`;
+}
+
+/** Quoted when needed. Texts that a spreadsheet would run as a formula get a leading apostrophe. */
+export function csvCell(value: string | number | null | undefined): string {
+    if (value === null || value === undefined) return '';
+    if (typeof value === 'number') return String(value);
+    const text = /^\s*[=+\-@\t\r＝＋－＠]/.test(value) ? `'${value}` : value;
+    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+// ============================================================
+// XLSX
+// ============================================================
+
+export async function buildReviewWorkbook(report: ReviewReport): Promise<Workbook> {
+    const ExcelJS = (await import('exceljs')).default;
     const workbook = new ExcelJS.Workbook();
-    workbook.creator = 'GBP Rank Tracker Review Intelligence';
+    workbook.creator = 'GBP Rank Tracker';
     workbook.created = new Date();
 
-    const analysis = JSON.parse(data.analysisData || '{}');
-    const reviews = data.reviews || [];
-    const { overview, sentiment, ratings, responses, legitimacy, content, temporal, actions, competitive } = analysis;
+    addSummarySheet(workbook, report);
+    addReviewsSheet(workbook, report);
+    addInsightsSheet(workbook, report);
+    addActionsSheet(workbook, report);
+    addFlaggedSheet(workbook, report);
+    addTrendsSheet(workbook, report);
+    return workbook;
+}
 
-    // ─── Sheet 1: Executive Summary ───
-    const summarySheet = workbook.addWorksheet('Executive Summary');
-    summarySheet.columns = [
-        { header: '', key: 'metric', width: 35 },
-        { header: '', key: 'value', width: 30 },
+function addSummarySheet(workbook: Workbook, report: ReviewReport) {
+    const { overview, ratings, sentiment, responses, legitimacy, temporal, coverage } = report.analysis;
+    const flow = reviewFlow(report);
+    const sheet = workbook.addWorksheet('Executive Summary');
+    sheet.columns = [{ width: 38 }, { width: 30 }, { width: 70 }];
+
+    sheet.addRow([excelText(`${report.businessName}: Google review report`)]).font = { bold: true, size: 16, color: { argb: VIOLET } };
+    sheet.addRow([`Reviews read on ${new Date(report.capturedAt).toLocaleDateString()}, exported on ${new Date().toLocaleDateString()}`]).font = { color: { argb: 'FF6B7280' } };
+
+    const section = (title: string) => {
+        sheet.addRow([]);
+        const row = sheet.addRow([title]);
+        row.font = { bold: true, size: 12, color: { argb: VIOLET } };
+        row.getCell(1).fill = row.getCell(2).fill = row.getCell(3).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF5F3FF' } };
+    };
+    const metric = (label: string, value: string | number | null | undefined, format?: string, note?: string) => {
+        const row = sheet.addRow([label, value ?? 'N/A', note ?? '']);
+        row.getCell(1).font = { bold: true };
+        row.getCell(2).alignment = { horizontal: 'left' };
+        row.getCell(3).font = { color: { argb: 'FF6B7280' } };
+        if (format && typeof value === 'number') row.getCell(2).numFmt = format;
+    };
+    const PERCENT = '0.0"%"';
+    const OF_100 = '0"/100"';
+
+    section('Data basis');
+    metric('Reviews on Google', report.googleTotal);
+    metric('Reviews in this report', coverage?.collected ?? report.reviews.length);
+    metric('Coverage', coverage?.percentage, PERCENT, coverage?.isPartial ? 'Only part of the reviews could be collected. Treat topics, sentiment and trends as a sample.' : undefined);
+    if (coverage?.ratingSource === 'google') metric('Star figures', "Google's own counts", undefined, 'Cover all reviews, not only the collected ones.');
+    if (coverage?.duplicatesRemoved) metric('Duplicates left out', coverage.duplicatesRemoved);
+    if (coverage?.unreadableRemoved) metric('Unreadable rows left out', coverage.unreadableRemoved);
+
+    section('Overview');
+    metric('Rating on Google', report.googleRating, '0.0');
+    metric('Average rating', overview.averageRating, '0.00');
+    if (report.change) metric('Change since the previous run', describeChange(report.change), undefined, `Google profile on ${new Date(report.change.since).toLocaleDateString()} compared with this run.`);
+    metric('Health score', overview.healthScore, OF_100, 'Combines rating, sentiment, reply rate, authenticity and promoters.');
+    metric('Grade', overview.gradeLabel);
+    metric('Net Promoter Score (estimate)', overview.netPromoterScore, undefined, '5★ minus 1-3★ reviews, in percent of all reviews.');
+    metric('Customer satisfaction index', overview.customerSatisfactionIndex, OF_100, 'All 1★ = 0, all 5★ = 100.');
+    metric('Response rate', overview.responseRate, PERCENT);
+    metric('Suspicious reviews', overview.fakeReviewPercentage, PERCENT);
+    metric('Momentum', overview.reputationMomentum, undefined, 'Last three months compared with before.');
+    metric('Average sentiment', overview.sentimentScore, '0.000', 'From -1 to +1.');
+
+    section('Ratings');
+    [...ratings.distribution].reverse().forEach(d => metric(`${d.rating}★ reviews`, d.count, undefined, `${d.percentage}%`));
+    metric('Trend', ratings.improvingOrDeclining);
+    metric('Recent average minus overall', ratings.recentVsOverallDelta, '+0.00;-0.00;0.00');
+    metric('Recency-weighted rating', flow.weightedRating, '0.00', 'A review loses half its weight every 12 months.');
+    metric('Bayesian average', ratings.bayesianAverage, '0.00', 'Corrected for small numbers of reviews.');
+    metric('New reviews per month', flow.perMonth, '0.0');
+
+    section('Sentiment');
+    metric('Overall', sentiment.overallLabel);
+    metric('Positive reviews', sentiment.positiveCount);
+    metric('Mixed reviews', sentiment.mixedCount);
+    metric('Neutral reviews', sentiment.neutralCount);
+    metric('Negative reviews', sentiment.negativeCount);
+    metric('Text agrees with stars', sentiment.ratingTextAlignment, '0"%"');
+    metric('Text contradicts stars', sentiment.sarcasmSuspectCount);
+
+    section('Owner replies');
+    metric('Replies', responses.totalResponses);
+    metric('Response rate, 1-2★ reviews', responses.responseRateNegative, PERCENT);
+    metric('Response rate, 4-5★ reviews', responses.responseRatePositive, PERCENT);
+    metric('Response time', responses.averageResponseTime);
+    metric('Average reply length (characters)', responses.averageResponseLength);
+    metric('Replies built from repeated sentences', responses.templateDetectionRate, PERCENT);
+    metric('Replies that name the reviewer', responses.personalizedRate, PERCENT);
+    metric('Empathy in replies to criticism', responses.empathyScore, '0"%"');
+
+    section('Authenticity');
+    metric('Trust score', legitimacy.overallTrustScore, OF_100);
+    metric('Reviews to check', legitimacy.totalSuspicious);
+    metric('Accounts with a single review', legitimacy.oneReviewPercentage, PERCENT);
+    metric('Stars without text', legitimacy.ratingOnlyPercentage, PERCENT);
+    metric('Texts posted by several reviewers', legitimacy.duplicateContentCount);
+
+    section('Activity');
+    metric('Busiest month', flow.busiestMonth);
+    metric('Volume trend', temporal.recentTrend);
+    metric('Freshness of the newest reviews', flow.freshness, OF_100);
+    if (temporal.seasonalPattern) metric('Season', temporal.seasonalPattern);
+}
+
+function addReviewsSheet(workbook: Workbook, report: ReviewReport) {
+    const sheet = workbook.addWorksheet('All Reviews', { views: [{ state: 'frozen', ySplit: 1 }] });
+    sheet.columns = [
+        { header: 'Reviewer', key: 'name', width: 24 },
+        { header: 'Rating', key: 'rating', width: 8 },
+        { header: 'Review Text', key: 'text', width: 70 },
+        { header: 'Date', key: 'date', width: 12, style: { numFmt: 'yyyy-mm-dd' } },
+        { header: 'Date Precision', key: 'precision', width: 14 },
+        { header: 'Shown on Google', key: 'published', width: 18 },
+        { header: 'Sentiment', key: 'sentiment', width: 12 },
+        { header: 'Sentiment Score', key: 'sentimentScore', width: 15 },
+        { header: 'Suspicion Score', key: 'fakeScore', width: 15 },
+        { header: 'Flagged', key: 'flagged', width: 9 },
+        { header: 'Owner Reply', key: 'response', width: 60 },
+        { header: 'Reply Date', key: 'responseDate', width: 16 },
+        { header: 'Reviewer Reviews', key: 'reviewCount', width: 16 },
+        { header: 'Reviewer Photos', key: 'photoCount', width: 16 },
+        { header: 'Reviewer Profile', key: 'url', width: 40 },
     ];
+    styleHeader(sheet, VIOLET);
 
-    // Title row
-    summarySheet.mergeCells('A1:B1');
-    const titleCell = summarySheet.getCell('A1');
-    titleCell.value = `📊 ${data.businessName} — Review Intelligence Report`;
-    titleCell.font = { bold: true, size: 16, color: { argb: 'FF7C3AED' } };
-    titleCell.alignment = { horizontal: 'center' };
-
-    summarySheet.mergeCells('A2:B2');
-    summarySheet.getCell('A2').value = `Generated: ${new Date().toLocaleDateString()} | ${data.totalReviews} reviews | ⭐ ${data.averageRating?.toFixed(1)} average`;
-    summarySheet.getCell('A2').font = { size: 10, color: { argb: 'FF6B7280' } };
-    summarySheet.getCell('A2').alignment = { horizontal: 'center' };
-
-    let row = 4;
-    const addMetric = (label: string, value: any) => {
-        const r = summarySheet.getRow(row);
-        r.getCell(1).value = label;
-        r.getCell(1).font = { bold: true };
-        r.getCell(2).value = String(value ?? 'N/A');
-        row++;
-    };
-
-    const addSectionHeader = (title: string) => {
-        row++;
-        summarySheet.mergeCells(`A${row}:B${row}`);
-        const cell = summarySheet.getCell(`A${row}`);
-        cell.value = title;
-        cell.font = { bold: true, size: 12, color: { argb: 'FF7C3AED' } };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF5F3FF' } };
-        row++;
-    };
-
-    if (overview) {
-        addSectionHeader('🏆 Overview');
-        addMetric('Health Score', `${overview.healthScore}/100`);
-        addMetric('Grade', overview.gradeLabel);
-        addMetric('Net Promoter Score', overview.netPromoterScore ?? 'N/A');
-        addMetric('Customer Satisfaction Index', `${overview.customerSatisfactionIndex ?? 0}%`);
-        addMetric('Response Rate', `${overview.responseRate}%`);
-        addMetric('Fake Review %', `${overview.fakeReviewPercentage}%`);
-        addMetric('Review Authenticity Score', `${overview.reviewAuthenticityScore ?? 0}%`);
-        addMetric('Engagement Score', `${overview.engagementScore ?? 0}%`);
-        addMetric('Reputation Momentum', overview.reputationMomentum || 'STABLE');
-        addMetric('Overall Sentiment', overview.sentimentScore > 0 ? `+${overview.sentimentScore}` : overview.sentimentScore);
-    }
-
-    if (ratings) {
-        addSectionHeader('⭐ Rating Metrics');
-        addMetric('Average Rating', data.averageRating?.toFixed(2));
-        addMetric('5-Star Ratio', `${ratings.fiveStarRatio}%`);
-        addMetric('1-Star Ratio', `${ratings.oneStarRatio}%`);
-        addMetric('Trend', ratings.improvingOrDeclining);
-        addMetric('Rating Velocity', `${ratings.ratingVelocity}/month`);
-        ratings.distribution?.forEach((d: any) => {
-            addMetric(`${d.rating}★ Count`, `${d.count} (${d.percentage}%)`);
+    newestFirst(report.reviews, report.capturedAt).forEach(r => {
+        const dated = reviewDate(r, report.capturedAt);
+        const row = sheet.addRow({
+            name: excelText(r.reviewerName), rating: r.rating, text: excelText(r.text),
+            date: dated?.date ?? null, precision: dated?.precision ?? '', published: r.publishedDate ?? '',
+            sentiment: r.sentimentLabel, sentimentScore: r.sentimentScore,
+            fakeScore: r.fakeScore, flagged: r.isLikelyFake ? 'Yes' : 'No',
+            response: excelText(r.responseText), responseDate: r.responseDate ?? '',
+            reviewCount: r.reviewCount ?? null, photoCount: r.photoCount ?? null, url: excelText(r.reviewerUrl),
         });
-    }
+        row.alignment = { vertical: 'top' };
+        row.getCell('text').alignment = row.getCell('response').alignment = { vertical: 'top', wrapText: true };
+        row.getCell('rating').font = { bold: true, color: { argb: r.rating >= 4 ? 'FF059669' : r.rating <= 2 ? 'FFDC2626' : 'FFB45309' } };
+        if (r.isLikelyFake) row.getCell('flagged').font = { bold: true, color: { argb: 'FFDC2626' } };
+    });
+    sheet.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: sheet.columnCount } };
+}
 
-    if (sentiment) {
-        addSectionHeader('💬 Sentiment Analysis');
-        addMetric('Overall Label', sentiment.overallLabel);
-        addMetric('Positive Reviews', sentiment.positiveCount);
-        addMetric('Negative Reviews', sentiment.negativeCount);
-        addMetric('Neutral Reviews', sentiment.neutralCount);
-        addMetric('Rating-Text Alignment', `${sentiment.ratingTextAlignment}%`);
-        addMetric('Sarcasm Suspects', sentiment.sarcasmSuspectCount ?? 0);
-    }
+function addInsightsSheet(workbook: Workbook, { analysis, topics }: ReviewReport) {
+    const { overview, content, sentiment } = analysis;
+    const sheet = workbook.addWorksheet('Insights', { views: [{ state: 'frozen', ySplit: 1 }] });
+    sheet.columns = [
+        { header: 'Category', key: 'category', width: 22 },
+        { header: 'Item', key: 'item', width: 60 },
+        { header: 'Reviews', key: 'count', width: 10 },
+        { header: 'Detail', key: 'detail', width: 80 },
+    ];
+    styleHeader(sheet, 'FF059669');
+    const add = (category: string, item: string, count?: number, detail?: string) => {
+        sheet.addRow({ category, item: excelText(item), count, detail: excelText(detail) }).alignment = { vertical: 'top', wrapText: true };
+    };
 
-    if (responses) {
-        addSectionHeader('📝 Response Quality');
-        addMetric('Response Rate', `${responses.responseRate}%`);
-        addMetric('Negative Response Rate', `${responses.responseRateNegative}%`);
-        addMetric('Empathy Score', `${responses.empathyScore}/100`);
-        addMetric('Template Detection Rate', `${responses.templateDetectionRate}%`);
-    }
+    overview.strengthsSummary.forEach(s => add('Strength', s));
+    overview.weaknessesSummary.forEach(s => add('Weakness', s));
+    overview.riskAlerts.forEach(s => add('Risk', s));
+    content.praiseThemes.forEach(t => add('Praise', t.theme, t.count, t.examples[0]));
+    content.complaintThemes.forEach(t => add('Complaint', t.theme, t.count, t.examples[0]));
+    sentiment.aspectSentiments.forEach(a => add('Aspect', a.aspect, a.positive + a.negative + a.neutral, `${a.positive} positive, ${a.negative} negative, ${a.neutral} neutral`));
+    content.staffMentions?.forEach(s => add('Person mentioned', s.name, s.count, `Average ${s.avgRating}★`));
+    content.servicesMentioned.forEach(s => add('Service', s.service, s.count, s.sentiment));
+    topics.forEach(t => add('Topic listed by Google', t.label, t.count));
+    content.topKeywords.forEach(k => add('Keyword', k.word, k.count, k.sentiment));
+    content.topPhrases.forEach(p => add('Phrase', p.phrase, p.count));
+}
 
-    if (legitimacy) {
-        addSectionHeader('🛡️ Legitimacy');
-        addMetric('Trust Score', `${legitimacy.overallTrustScore}/100`);
-        addMetric('Suspicious Reviews', `${legitimacy.totalSuspicious} (${legitimacy.suspiciousPercentage}%)`);
-        addMetric('1-Review Accounts', `${legitimacy.oneReviewPercentage}%`);
-        addMetric('Rating-Only Reviews', `${legitimacy.ratingOnlyPercentage}%`);
-        addMetric('Duplicate Content', legitimacy.duplicateContentCount ?? 0);
-        addMetric('Reviewer Diversity', legitimacy.reviewerDiversityIndex ?? 'N/A');
-    }
+function addActionsSheet(workbook: Workbook, { analysis: { actions } }: ReviewReport) {
+    const sheet = workbook.addWorksheet('Action Items', { views: [{ state: 'frozen', ySplit: 1 }] });
+    sheet.columns = [
+        { header: 'Priority', key: 'severity', width: 14 },
+        { header: 'Issue', key: 'issue', width: 45 },
+        { header: 'Evidence', key: 'evidence', width: 55 },
+        { header: 'Suggestion', key: 'suggestion', width: 80 },
+    ];
+    styleHeader(sheet, 'FFDC2626');
+    const add = (severity: string, issue: string, evidence = '', suggestion = '') => {
+        sheet.addRow({ severity, issue: excelText(issue), evidence: excelText(evidence), suggestion: excelText(suggestion) }).alignment = { vertical: 'top', wrapText: true };
+    };
 
-    // ─── Sheet 2: All Reviews ───
-    const reviewSheet = workbook.addWorksheet('All Reviews');
-    reviewSheet.columns = [
-        { header: 'Reviewer Name', key: 'name', width: 25 },
+    actions.priorityIssues.forEach(i => add(i.severity, i.issue, i.evidence, i.suggestion));
+    actions.recommendedActions.forEach(a => add(a.priority, a.action, '', a.impact));
+    actions.quickWins.forEach(w => add('Quick win', w));
+    actions.longTermStrategies.forEach(s => add('Long term', s));
+    actions.suggestedResponses.forEach(s => add('Reply draft', `Reply to ${s.reviewerName} (${s.rating}★)`, s.reviewText, s.suggestedResponse));
+}
+
+function addFlaggedSheet(workbook: Workbook, report: ReviewReport) {
+    const flagged = report.reviews.filter(r => r.isLikelyFake).sort((a, b) => b.fakeScore - a.fakeScore);
+    if (!flagged.length) return;
+    const sheet = workbook.addWorksheet('Flagged Reviews', { views: [{ state: 'frozen', ySplit: 1 }] });
+    sheet.columns = [
+        { header: 'Reviewer', key: 'name', width: 24 },
         { header: 'Rating', key: 'rating', width: 8 },
         { header: 'Review Text', key: 'text', width: 60 },
-        { header: 'Date', key: 'date', width: 15 },
-        { header: 'Sentiment', key: 'sentiment', width: 12 },
-        { header: 'Sentiment Score', key: 'sentimentScore', width: 14 },
-        { header: 'Fake Score', key: 'fakeScore', width: 10 },
-        { header: 'Flagged', key: 'flagged', width: 8 },
-        { header: 'Owner Response', key: 'response', width: 50 },
-        { header: 'Response Date', key: 'responseDate', width: 15 },
-        { header: 'Reviewer Reviews', key: 'reviewCount', width: 14 },
-        { header: 'Reviewer Photos', key: 'photoCount', width: 14 },
+        { header: 'Suspicion Score', key: 'score', width: 15 },
+        { header: 'Signals', key: 'reasons', width: 70 },
+        { header: 'Reviewer Profile', key: 'url', width: 40 },
     ];
-
-    // Style header
-    const headerRow = reviewSheet.getRow(1);
-    headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-    headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF7C3AED' } };
-
-    reviews.forEach((r: any) => {
-        const row = reviewSheet.addRow({
-            name: r.reviewerName,
-            rating: r.rating,
-            text: r.text || '',
-            date: r.publishedDate || '',
-            sentiment: r.sentimentLabel || '',
-            sentimentScore: r.sentimentScore ?? '',
-            fakeScore: r.fakeScore ?? '',
-            flagged: r.isLikelyFake ? '⚠️ YES' : 'No',
-            response: r.responseText || '',
-            responseDate: r.responseDate || '',
-            reviewCount: r.reviewCount ?? '',
-            photoCount: r.photoCount ?? '',
-        });
-
-        // Color-code by rating
-        const ratingCell = row.getCell('rating');
-        if (r.rating >= 4) ratingCell.font = { color: { argb: 'FF059669' }, bold: true };
-        else if (r.rating <= 2) ratingCell.font = { color: { argb: 'FFDC2626' }, bold: true };
-
-        // Color-code flagged
-        if (r.isLikelyFake) {
-            row.getCell('flagged').font = { color: { argb: 'FFDC2626' }, bold: true };
-            row.eachCell(cell => {
-                cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
-            });
-        }
+    styleHeader(sheet, 'FFB45309');
+    flagged.forEach(r => {
+        sheet.addRow({
+            name: excelText(r.reviewerName), rating: r.rating, text: excelText(r.text) || '(no text)', score: r.fakeScore,
+            reasons: r.fakeReasons.join('; '), url: excelText(r.reviewerUrl),
+        }).alignment = { vertical: 'top', wrapText: true };
     });
-
-    // Auto-filter on reviews
-    reviewSheet.autoFilter = { from: 'A1', to: 'L1' };
-
-    // ─── Sheet 3: Strengths & Weaknesses ───
-    if (overview || content) {
-        const insightsSheet = workbook.addWorksheet('Insights');
-        insightsSheet.columns = [
-            { header: 'Category', key: 'category', width: 20 },
-            { header: 'Item', key: 'item', width: 60 },
-        ];
-        const insightHeader = insightsSheet.getRow(1);
-        insightHeader.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        insightHeader.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF10B981' } };
-
-        overview?.strengthsSummary?.forEach((s: string) => insightsSheet.addRow({ category: '✅ Strength', item: s }));
-        overview?.weaknessesSummary?.forEach((w: string) => insightsSheet.addRow({ category: '⚠️ Weakness', item: w }));
-        overview?.riskAlerts?.forEach((a: string) => insightsSheet.addRow({ category: '🚨 Risk', item: a }));
-        content?.praiseThemes?.forEach((t: any) => insightsSheet.addRow({ category: '👍 Praise Theme', item: `${t.theme} (${t.count}x)` }));
-        content?.complaintThemes?.forEach((t: any) => insightsSheet.addRow({ category: '👎 Complaint', item: `${t.theme} (${t.count}x)` }));
-        content?.topKeywords?.forEach((k: any) => insightsSheet.addRow({ category: `🏷️ Keyword (${k.sentiment})`, item: `${k.word} (${k.count}x)` }));
-    }
-
-    // ─── Sheet 4: Action Items ───
-    if (actions) {
-        const actionsSheet = workbook.addWorksheet('Action Items');
-        actionsSheet.columns = [
-            { header: 'Priority', key: 'severity', width: 12 },
-            { header: 'Issue', key: 'issue', width: 35 },
-            { header: 'Evidence', key: 'evidence', width: 40 },
-            { header: 'Suggestion', key: 'suggestion', width: 50 },
-        ];
-        const actionHeader = actionsSheet.getRow(1);
-        actionHeader.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        actionHeader.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEF4444' } };
-
-        actions.priorityIssues?.forEach((issue: any) => {
-            actionsSheet.addRow({
-                severity: issue.severity,
-                issue: issue.issue,
-                evidence: issue.evidence,
-                suggestion: issue.suggestion,
-            });
-        });
-
-        if (actions.quickWins?.length || actions.longTermStrategies?.length) {
-            actionsSheet.addRow({});
-            actions.quickWins?.forEach((w: string) => actionsSheet.addRow({ severity: '⚡ Quick Win', issue: w }));
-            actions.longTermStrategies?.forEach((s: string) => actionsSheet.addRow({ severity: '🎯 Long-term', issue: s }));
-        }
-    }
-
-    // ─── Sheet 5: Flagged Reviews ───
-    const flagged = reviews.filter((r: any) => r.isLikelyFake);
-    if (flagged.length > 0) {
-        const flaggedSheet = workbook.addWorksheet('Flagged Reviews');
-        flaggedSheet.columns = [
-            { header: 'Reviewer', key: 'name', width: 25 },
-            { header: 'Rating', key: 'rating', width: 8 },
-            { header: 'Text', key: 'text', width: 50 },
-            { header: 'Fake Score', key: 'fakeScore', width: 12 },
-            { header: 'Reasons', key: 'reasons', width: 50 },
-        ];
-        const flagHeader = flaggedSheet.getRow(1);
-        flagHeader.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        flagHeader.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDC2626' } };
-
-        flagged.forEach((r: any) => {
-            const reasons: string[] = [];
-            if (!r.text || r.text.length < 20) reasons.push('Minimal text');
-            if (r.reviewCount !== undefined && r.reviewCount <= 1) reasons.push('Single-review account');
-            if (!r.photoCount) reasons.push('No photos');
-            if ((r.rating === 1 || r.rating === 5) && (!r.text || r.text.length < 30)) reasons.push('Extreme rating, no detail');
-
-            flaggedSheet.addRow({
-                name: r.reviewerName,
-                rating: r.rating,
-                text: r.text || '(No text)',
-                fakeScore: r.fakeScore,
-                reasons: reasons.join('; ') || 'Multiple signals',
-            });
-        });
-    }
-
-    // ─── Sheet 6: Temporal Trends ───
-    if (temporal?.reviewsPerMonth?.length) {
-        const trendsSheet = workbook.addWorksheet('Monthly Trends');
-        trendsSheet.columns = [
-            { header: 'Month', key: 'month', width: 15 },
-            { header: 'Review Count', key: 'count', width: 14 },
-            { header: 'Avg Rating', key: 'avgRating', width: 12 },
-        ];
-        const trendHeader = trendsSheet.getRow(1);
-        trendHeader.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        trendHeader.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF6366F1' } };
-
-        temporal.reviewsPerMonth.forEach((m: any) => {
-            trendsSheet.addRow({ month: m.month, count: m.count, avgRating: m.avgRating ?? '' });
-        });
-    }
-
-    // Download
-    const buffer = await workbook.xlsx.writeBuffer();
-    const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${data.businessName?.replace(/[^a-zA-Z0-9]/g, '_') || 'reviews'}_review_intelligence.xlsx`;
-    a.click();
-    window.URL.revokeObjectURL(url);
 }
 
+function addTrendsSheet(workbook: Workbook, { analysis: { temporal } }: ReviewReport) {
+    if (!temporal.reviewsPerMonth.length && !temporal.reviewsPerYear?.length) return;
+    const sheet = workbook.addWorksheet('Monthly Trends', { views: [{ state: 'frozen', ySplit: 1 }] });
+    sheet.columns = [
+        { header: 'Period', key: 'period', width: 18 },
+        { header: 'Reviews', key: 'count', width: 10 },
+        { header: 'Average Rating', key: 'rating', width: 15, style: { numFmt: '0.00' } },
+        { header: 'Note', key: 'note', width: 60 },
+    ];
+    styleHeader(sheet, 'FF4F46E5');
+    temporal.reviewsPerMonth.forEach(m => sheet.addRow({ period: m.month, count: m.count, rating: m.avgRating ?? null, note: m.incomplete ? 'Incomplete: the collected reviews end in this month' : '' }));
+    sheet.addRow({});
+    temporal.reviewsPerYear?.forEach(y => sheet.addRow({ period: y.period, count: y.count, rating: y.avgRating }));
+}
+
+function styleHeader(sheet: Worksheet, color: string) {
+    const header = sheet.getRow(1);
+    header.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    header.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: color } };
+}
 
 // ============================================================
-// JSON EXPORT — Structured data dump
+// CSV & JSON
 // ============================================================
-export function exportReviewsToJSON(data: any) {
-    const analysis = JSON.parse(data.analysisData || '{}');
-    const reviews = data.reviews || [];
 
-    const exportData = {
+export function buildReviewCsv(report: ReviewReport): string {
+    const columns: [string, (r: ReportReview) => string | number | null | undefined][] = [
+        ['Reviewer', r => r.reviewerName],
+        ['Rating', r => r.rating],
+        ['Review Text', r => r.text],
+        ['Date', r => reviewDate(r, report.capturedAt)?.date.toISOString().slice(0, 10)],
+        ['Date Precision', r => reviewDate(r, report.capturedAt)?.precision],
+        ['Shown on Google', r => r.publishedDate],
+        ['Sentiment', r => r.sentimentLabel],
+        ['Sentiment Score', r => r.sentimentScore],
+        ['Suspicion Score', r => r.fakeScore],
+        ['Flagged', r => r.isLikelyFake ? 'Yes' : 'No'],
+        ['Signals', r => r.fakeReasons.join('; ')],
+        ['Owner Reply', r => r.responseText],
+        ['Reply Date', r => r.responseDate],
+        ['Reviewer Reviews', r => r.reviewCount],
+        ['Reviewer Photos', r => r.photoCount],
+        ['Reviewer Profile', r => r.reviewerUrl],
+    ];
+    const lines = [columns.map(([header]) => header).join(',')];
+    newestFirst(report.reviews, report.capturedAt).forEach(r => lines.push(columns.map(([, value]) => csvCell(value(r))).join(',')));
+    // The byte order mark makes Excel read the file as UTF-8
+    return `\uFEFF${lines.join('\r\n')}\r\n`;
+}
+
+export function buildReviewJson(report: ReviewReport) {
+    const { coverage, ...metrics } = report.analysis;
+    return {
         metadata: {
-            businessName: data.businessName,
-            businessUrl: data.businessUrl,
-            totalReviews: data.totalReviews,
-            averageRating: data.averageRating,
-            analysisDate: data.createdAt,
+            businessName: report.businessName,
+            businessUrl: report.businessUrl,
+            totalReviews: report.googleTotal,
+            averageRating: report.googleRating,
+            analysisDate: report.capturedAt,
             exportDate: new Date().toISOString(),
-            generatedBy: 'GBP Rank Tracker Review Intelligence',
+            generatedBy: 'GBP Rank Tracker',
         },
-        metrics: {
-            overview: analysis.overview || null,
-            sentiment: analysis.sentiment || null,
-            ratings: analysis.ratings || null,
-            responses: analysis.responses || null,
-            legitimacy: analysis.legitimacy || null,
-            content: analysis.content || null,
-            temporal: analysis.temporal || null,
-            actions: analysis.actions || null,
-            competitive: analysis.competitive || null,
-            reviewer: analysis.reviewer || null,
-        },
-        reviews: reviews.map((r: any) => ({
-            reviewerName: r.reviewerName,
-            reviewerUrl: r.reviewerUrl || null,
-            reviewImage: r.reviewImage || null,
-            rating: r.rating,
-            text: r.text || null,
-            publishedDate: r.publishedDate || null,
-            responseText: r.responseText || null,
-            responseDate: r.responseDate || null,
-            sentimentLabel: r.sentimentLabel || null,
-            sentimentScore: r.sentimentScore ?? null,
-            fakeScore: r.fakeScore ?? null,
-            isLikelyFake: r.isLikelyFake || false,
-            reviewerMetadata: {
+        coverage,
+        profileChange: report.change,
+        metrics,
+        googleTopics: report.topics,
+        reviews: newestFirst(report.reviews, report.capturedAt).map(r => {
+            const dated = reviewDate(r, report.capturedAt);
+            return {
+                reviewerName: r.reviewerName,
+                reviewerUrl: r.reviewerUrl ?? null,
+                reviewImage: r.reviewImage ?? null,
+                rating: r.rating,
+                text: r.text ?? null,
+                publishedDate: r.publishedDate ?? null,
+                date: dated?.date.toISOString() ?? null,
+                datePrecision: dated?.precision ?? null,
+                responseText: r.responseText ?? null,
+                responseDate: r.responseDate ?? null,
+                sentimentLabel: r.sentimentLabel,
+                sentimentScore: r.sentimentScore,
+                isLikelyFake: r.isLikelyFake,
+                fakeScore: r.fakeScore,
+                fakeReasons: r.fakeReasons,
                 reviewCount: r.reviewCount ?? null,
                 photoCount: r.photoCount ?? null,
-            },
-        })),
+            };
+        }),
     };
-
-    const json = JSON.stringify(exportData, null, 2);
-    const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${data.businessName?.replace(/[^a-zA-Z0-9]/g, '_') || 'reviews'}_data.json`;
-    a.click();
-    URL.revokeObjectURL(url);
 }
 
-
 // ============================================================
-// PDF EXPORT — Comprehensive multi-page report
+// SAVING
 // ============================================================
-export function exportReviewsToPDF(data: any) {
-    const analysis = JSON.parse(data.analysisData || '{}');
-    const reviews = data.reviews || [];
-    const { overview, sentiment, ratings, responses, legitimacy, content, temporal, actions, competitive, reviewer } = analysis;
 
-    const printWin = window.open('', '_blank');
-    if (!printWin) { alert('Please allow popups to export PDF'); return; }
+/** Keeps letters of every script, so a Japanese or Arabic name stays recognisable. */
+export function reportFileName(report: ReviewReport, extension: string): string {
+    const name = report.businessName.replace(/[^\p{L}\p{M}\p{N}]+/gu, '_').replace(/^_+|_+$/g, '').slice(0, 80).toWellFormed() || 'reviews';
+    return `${name}_reviews_${report.capturedAt.slice(0, 10)}.${extension}`;
+}
 
-    const healthColor = overview?.healthScore >= 80 ? '#10b981' : overview?.healthScore >= 60 ? '#f59e0b' : '#ef4444';
-    const sentimentColor = (overview?.sentimentScore ?? 0) > 0 ? '#10b981' : '#ef4444';
+export async function exportReviewsToXLSX(report: ReviewReport) {
+    const buffer = await (await buildReviewWorkbook(report)).xlsx.writeBuffer();
+    save(new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), reportFileName(report, 'xlsx'));
+}
 
-    // Helpers
-    const esc = (s: any) => String(s ?? '').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const starBar = (rating: number, pct: number, count: number) => `
-        <div style="display:flex;align-items:center;gap:8px;margin:3px 0">
-            <span style="width:25px;font-weight:700;font-size:13px;color:#374151">${rating}★</span>
-            <div style="flex:1;height:18px;background:#e5e7eb;border-radius:9px;overflow:hidden">
-                <div style="width:${pct}%;height:100%;background:${rating >= 4 ? '#10b981' : rating === 3 ? '#f59e0b' : '#ef4444'};border-radius:9px"></div>
-            </div>
-            <span style="width:55px;text-align:right;font-size:11px;font-weight:600;color:#6b7280">${count} (${pct}%)</span>
-        </div>`;
-    const metricBox = (label: string, value: any, color: string, bg: string) =>
-        `<div style="text-align:center;padding:14px;border-radius:12px;background:${bg}"><div style="font-size:26px;font-weight:800;color:${color}">${value}</div><div style="font-size:9px;font-weight:600;text-transform:uppercase;letter-spacing:0.5px;margin-top:2px;color:${color}">${label}</div></div>`;
-    const starStr = (r: number) => '★'.repeat(r) + '☆'.repeat(5 - r);
+export function exportReviewsToCSV(report: ReviewReport) {
+    save(new Blob([buildReviewCsv(report)], { type: 'text/csv;charset=utf-8' }), reportFileName(report, 'csv'));
+}
 
-    // Derived data
-    const ratingBars = ratings?.distribution?.sort((a: any, b: any) => b.rating - a.rating)?.map((d: any) => starBar(d.rating, d.percentage, d.count)).join('') || '';
-    const keywordTags = content?.topKeywords?.slice(0, 20)?.map((k: any) =>
-        `<span style="display:inline-block;padding:4px 12px;margin:3px;border-radius:20px;font-size:11px;font-weight:600;background:${k.sentiment === 'positive' ? '#d1fae5' : k.sentiment === 'negative' ? '#fee2e2' : '#f3f4f6'};color:${k.sentiment === 'positive' ? '#065f46' : k.sentiment === 'negative' ? '#991b1b' : '#374151'}">${esc(k.word)} (${k.count})</span>`
-    ).join('') || '';
+export function exportReviewsToJSON(report: ReviewReport) {
+    save(new Blob([JSON.stringify(buildReviewJson(report), null, 2)], { type: 'application/json' }), reportFileName(report, 'json'));
+}
 
-    const flaggedReviews = reviews.filter((r: any) => r.isLikelyFake);
-    const unrespondedNegative = reviews.filter((r: any) => r.rating <= 2 && !r.responseText);
-    const unrespondedAll = reviews.filter((r: any) => !r.responseText);
-    const respondedCount = reviews.filter((r: any) => r.responseText).length;
+/**
+ * The PDF is printed by the browser engine of the app, which knows every script and
+ * emoji the system has fonts for. If that engine is not available the print dialog of
+ * this window takes over ("Save as PDF").
+ */
+export async function exportReviewsToPDF(report: ReviewReport, runId?: string | null) {
+    const query = runId ? `?runId=${encodeURIComponent(runId)}` : '';
+    const response = await fetch(`/api/reviews/${report.id}/report${query}`).catch(() => null);
+    if (response?.ok) return save(await response.blob(), reportFileName(report, 'pdf'));
 
-    const reviewCard = (r: any, showFlags = false) => {
-        const reasons: string[] = [];
-        if (showFlags) {
-            if (!r.text || r.text.length < 20) reasons.push('Minimal text');
-            if (r.reviewCount !== undefined && r.reviewCount <= 1) reasons.push('Single-review account');
-            if (!r.photoCount) reasons.push('No photos on profile');
-            if ((r.rating === 1 || r.rating === 5) && (!r.text || r.text.length < 30)) reasons.push('Extreme rating, no detail');
-        }
-        return `<div style="background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:14px;margin:8px 0;${r.isLikelyFake ? 'border-left:4px solid #ef4444' : ''};page-break-inside:avoid">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-                <div style="display:flex;align-items:center;gap:8px">
-                    <strong style="font-size:12px">${esc(r.reviewerName)}</strong>
-                    <span style="font-size:16px;color:${r.rating >= 4 ? '#f59e0b' : r.rating <= 2 ? '#ef4444' : '#6b7280'}">${starStr(r.rating)}</span>
-                    ${r.sentimentLabel ? `<span style="padding:2px 8px;border-radius:6px;font-size:9px;font-weight:700;background:${r.sentimentLabel === 'POSITIVE' ? '#d1fae5' : r.sentimentLabel === 'NEGATIVE' ? '#fee2e2' : '#f3f4f6'};color:${r.sentimentLabel === 'POSITIVE' ? '#065f46' : r.sentimentLabel === 'NEGATIVE' ? '#991b1b' : '#374151'}">${r.sentimentLabel}</span>` : ''}
-                    ${r.isLikelyFake ? `<span style="padding:2px 8px;border-radius:6px;font-size:9px;font-weight:700;background:#fee2e2;color:#991b1b">⚠️ FLAGGED (${r.fakeScore}/100)</span>` : ''}
-                </div>
-                <span style="font-size:10px;color:#9ca3af">${r.publishedDate || ''}</span>
-            </div>
-            <p style="font-size:11px;color:#374151;margin:4px 0;line-height:1.5">${r.text ? esc(r.text) : '<em style="color:#9ca3af">No review text</em>'}</p>
-            ${r.reviewCount != null ? `<div style="margin-top:4px;font-size:9px;color:#9ca3af">Reviewer: ${r.reviewCount} reviews · ${r.photoCount ?? 0} photos</div>` : ''}
-            ${r.responseText ? `<div style="margin-top:8px;background:#eff6ff;padding:10px;border-radius:8px;border-left:3px solid #3b82f6">
-                <div style="font-size:9px;font-weight:700;color:#2563eb;margin-bottom:3px">OWNER RESPONSE ${r.responseDate ? '· ' + r.responseDate : ''}</div>
-                <p style="font-size:10px;color:#374151;line-height:1.4">${esc(r.responseText)}</p>
-            </div>` : ''}
-            ${showFlags && reasons.length > 0 ? `<div style="margin-top:6px;padding:6px 10px;background:#fef2f2;border-radius:6px;font-size:9px;color:#991b1b">Flags: ${reasons.join(' · ')}</div>` : ''}
-        </div>`;
-    };
+    const [{ buildReviewReportHtml }, branding] = await Promise.all([import('./reviewReportHtml'), loadBranding()]);
+    const frame = document.createElement('iframe');
+    frame.style.cssText = 'position:fixed;width:0;height:0;border:0;visibility:hidden';
+    frame.srcdoc = buildReviewReportHtml(report, branding);
+    await new Promise(resolve => { frame.onload = resolve; document.body.appendChild(frame); });
+    frame.contentWindow!.onafterprint = () => frame.remove();
+    frame.contentWindow!.focus();
+    frame.contentWindow!.print();
+}
 
-    const issueCards = actions?.priorityIssues?.map((i: any) => `
-        <div style="background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:12px;margin:6px 0;page-break-inside:avoid">
-            <div style="display:flex;justify-content:space-between;align-items:center">
-                <strong style="font-size:12px">${esc(i.issue)}</strong>
-                <span style="padding:2px 10px;border-radius:6px;font-size:9px;font-weight:700;background:${i.severity === 'CRITICAL' || i.severity === 'URGENT' ? '#fee2e2' : '#fef3c7'};color:${i.severity === 'CRITICAL' || i.severity === 'URGENT' ? '#991b1b' : '#92400e'}">${i.severity}</span>
-            </div>
-            <p style="font-size:10px;color:#6b7280;margin:4px 0 0 0">Evidence: ${esc(i.evidence)}</p>
-            <p style="font-size:10px;color:#059669;margin:2px 0 0 0">💡 ${esc(i.suggestion)}</p>
-        </div>
-    `).join('') || '';
-
-    const trendRows = temporal?.reviewsPerMonth?.slice(-12)?.map((m: any) => `<tr><td style="padding:6px 12px;border-bottom:1px solid #f3f4f6;font-size:11px">${m.month}</td><td style="padding:6px 12px;border-bottom:1px solid #f3f4f6;font-size:11px;text-align:center">${m.count}</td><td style="padding:6px 12px;border-bottom:1px solid #f3f4f6;font-size:11px;text-align:center">${m.avgRating?.toFixed(1) ?? '-'}</td></tr>`).join('') || '';
-
-    printWin.document.write(`<!DOCTYPE html><html><head>
-        <title>${data.businessName} — Review Intelligence Report</title>
-        <style>
-            @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap');
-            * { margin:0; padding:0; box-sizing:border-box; }
-            body { font-family:'Inter',sans-serif; background:#f8fafc; color:#1a1a2e; width:800px; margin:0 auto; padding:30px; }
-            .card { background:#fff; border-radius:16px; box-shadow:0 1px 3px rgba(0,0,0,0.1); padding:24px; margin-bottom:16px; page-break-inside:avoid; }
-            .metric-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; }
-            .two-col { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
-            .section-title { font-size:16px; font-weight:800; margin-bottom:12px; padding-bottom:6px; border-bottom:2px solid #e5e7eb; color:#1a1a2e; }
-            .page-break { page-break-before: always; }
-            @media print {
-                body { padding:10px; }
-                .card { box-shadow:none; border:1px solid #e5e7eb; }
-                .no-break { page-break-inside:avoid; }
-            }
-        </style>
-    </head><body>
-
-    <!-- ====== PAGE 1: HEADER + EXECUTIVE SUMMARY ====== -->
-    <div style="background:linear-gradient(135deg,#7c3aed,#6d28d9);color:#fff;border-radius:20px;padding:30px;margin-bottom:20px">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start">
-            <div>
-                <h1 style="font-size:28px;font-weight:800;margin-bottom:4px">${esc(data.businessName)}</h1>
-                <p style="opacity:0.85;font-size:13px">Review Intelligence Report · ${new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}</p>
-                <p style="opacity:0.85;font-size:13px">⭐ ${data.averageRating?.toFixed(1)} average · ${data.totalReviews} total reviews · ${reviews.length} scraped & analyzed</p>
-                <p style="opacity:0.7;font-size:11px;margin-top:4px">${data.businessUrl}</p>
-            </div>
-            <div style="background:${healthColor};border-radius:16px;padding:16px 24px;text-align:center;min-width:80px">
-                <div style="font-size:34px;font-weight:800">${overview?.healthScore ?? '?'}</div>
-                <div style="font-size:10px;font-weight:600;opacity:0.9">${overview?.gradeLabel ?? 'N/A'}</div>
-            </div>
-        </div>
-    </div>
-
-    <!-- KEY METRICS -->
-    <div class="card">
-        <div class="section-title">📊 Key Performance Metrics</div>
-        <div class="metric-grid">
-            ${metricBox('NPS Score', overview?.netPromoterScore ?? 'N/A', '#059669', '#ecfdf5')}
-            ${metricBox('Response Rate', `${overview?.responseRate ?? 0}%`, '#2563eb', '#eff6ff')}
-            ${metricBox('Trust Score', `${legitimacy?.overallTrustScore ?? 'N/A'}`, '#d97706', '#fef3c7')}
-            ${metricBox('Sentiment', `${(overview?.sentimentScore ?? 0) > 0 ? '+' : ''}${overview?.sentimentScore ?? 0}`, sentimentColor, `${sentimentColor}15`)}
-            ${metricBox('Fake Reviews', `${overview?.fakeReviewPercentage ?? 0}%`, '#7c3aed', '#faf5ff')}
-            ${metricBox('Satisfaction', `${overview?.customerSatisfactionIndex ?? 0}%`, '#ea580c', '#fff7ed')}
-            ${metricBox('Authenticity', `${overview?.reviewAuthenticityScore ?? 0}%`, '#0891b2', '#ecfeff')}
-            ${metricBox('Engagement', `${overview?.engagementScore ?? 0}%`, '#4f46e5', '#eef2ff')}
-            ${metricBox('Momentum', overview?.reputationMomentum || 'STABLE', '#6b7280', '#f9fafb')}
-        </div>
-    </div>
-
-    <!-- RATINGS + SENTIMENT -->
-    <div class="two-col">
-        <div class="card">
-            <div class="section-title">⭐ Rating Distribution</div>
-            ${ratingBars}
-            <div style="margin-top:10px;padding:10px;background:#f8fafc;border-radius:8px;font-size:11px;color:#6b7280">
-                Trend: <strong>${ratings?.improvingOrDeclining ?? 'N/A'}</strong> · Velocity: <strong>${ratings?.ratingVelocity ?? 0}/mo</strong><br/>
-                5★ Ratio: <strong>${ratings?.fiveStarRatio ?? 0}%</strong> · 1★ Ratio: <strong>${ratings?.oneStarRatio ?? 0}%</strong>
-            </div>
-        </div>
-        <div class="card">
-            <div class="section-title">💬 Sentiment Analysis</div>
-            <div style="display:flex;gap:8px;margin-bottom:12px">
-                <div style="flex:1;text-align:center;padding:12px;background:#ecfdf5;border-radius:10px"><div style="font-size:24px;font-weight:800;color:#059669">${sentiment?.positiveCount ?? 0}</div><div style="font-size:9px;font-weight:600;color:#059669">POSITIVE</div></div>
-                <div style="flex:1;text-align:center;padding:12px;background:#f3f4f6;border-radius:10px"><div style="font-size:24px;font-weight:800;color:#6b7280">${sentiment?.neutralCount ?? 0}</div><div style="font-size:9px;font-weight:600;color:#6b7280">NEUTRAL</div></div>
-                <div style="flex:1;text-align:center;padding:12px;background:#fee2e2;border-radius:10px"><div style="font-size:24px;font-weight:800;color:#dc2626">${sentiment?.negativeCount ?? 0}</div><div style="font-size:9px;font-weight:600;color:#dc2626">NEGATIVE</div></div>
-            </div>
-            <div style="font-size:11px;color:#6b7280">
-                Rating-Text Alignment: <strong>${sentiment?.ratingTextAlignment ?? 0}%</strong><br/>
-                Sarcasm Suspects: <strong>${sentiment?.sarcasmSuspectCount ?? 0}</strong>
-            </div>
-        </div>
-    </div>
-
-    <!-- RESPONSE QUALITY + LEGITIMACY -->
-    <div class="two-col">
-        <div class="card">
-            <div class="section-title">📝 Response Quality</div>
-            <div style="font-size:12px;line-height:2">
-                <div>Overall Response Rate: <strong>${responses?.responseRate ?? 0}%</strong> (${respondedCount}/${reviews.length})</div>
-                <div>Negative Review Response Rate: <strong>${responses?.responseRateNegative ?? 0}%</strong></div>
-                <div>Empathy Score: <strong>${responses?.empathyScore ?? 0}/100</strong></div>
-                <div>Template Detection: <strong>${responses?.templateDetectionRate ?? 0}%</strong></div>
-                <div>Avg Response Length: <strong>${responses?.avgResponseLength ?? 0} chars</strong></div>
-                <div style="margin-top:4px;color:${unrespondedNegative.length > 0 ? '#dc2626' : '#059669'};font-weight:700">
-                    ${unrespondedNegative.length > 0 ? `⚠️ ${unrespondedNegative.length} negative reviews without response` : '✅ All negative reviews responded to'}
-                </div>
-            </div>
-        </div>
-        <div class="card">
-            <div class="section-title">🛡️ Legitimacy Analysis</div>
-            <div style="font-size:12px;line-height:2">
-                <div>Trust Score: <strong>${legitimacy?.overallTrustScore ?? 0}/100</strong></div>
-                <div>Suspicious Reviews: <strong>${legitimacy?.totalSuspicious ?? 0}</strong> (${legitimacy?.suspiciousPercentage ?? 0}%)</div>
-                <div>1-Review Accounts: <strong>${legitimacy?.oneReviewPercentage ?? 0}%</strong></div>
-                <div>Rating-Only (no text): <strong>${legitimacy?.ratingOnlyPercentage ?? 0}%</strong></div>
-                <div>Duplicate Content: <strong>${legitimacy?.duplicateContentCount ?? 0}</strong></div>
-                <div>Reviewer Diversity: <strong>${legitimacy?.reviewerDiversityIndex ?? 'N/A'}</strong></div>
-            </div>
-        </div>
-    </div>
-
-    <!-- KEYWORDS -->
-    ${keywordTags ? `<div class="card">
-        <div class="section-title">🏷️ Top Keywords & Themes</div>
-        <div>${keywordTags}</div>
-        ${content?.praiseThemes?.length ? `<div style="margin-top:12px"><strong style="font-size:11px;color:#065f46">👍 Praise Themes:</strong><div style="font-size:11px;color:#374151;margin-top:4px">${content.praiseThemes.map((t: any) => `${esc(t.theme)} (${t.count}x)`).join(' · ')}</div></div>` : ''}
-        ${content?.complaintThemes?.length ? `<div style="margin-top:8px"><strong style="font-size:11px;color:#991b1b">👎 Complaint Themes:</strong><div style="font-size:11px;color:#374151;margin-top:4px">${content.complaintThemes.map((t: any) => `${esc(t.theme)} (${t.count}x)`).join(' · ')}</div></div>` : ''}
-    </div>` : ''}
-
-    <!-- STRENGTHS / WEAKNESSES -->
-    ${(overview?.strengthsSummary?.length || overview?.weaknessesSummary?.length) ? `<div class="two-col">
-        ${overview?.strengthsSummary?.length ? `<div class="card" style="border-left:4px solid #10b981">
-            <div class="section-title" style="color:#065f46;border-color:#d1fae5">✅ Strengths</div>
-            <ul style="list-style:none;font-size:12px;line-height:1.8">${overview.strengthsSummary.map((s: string) => `<li style="color:#065f46">✅ ${esc(s)}</li>`).join('')}</ul>
-        </div>` : ''}
-        ${overview?.weaknessesSummary?.length ? `<div class="card" style="border-left:4px solid #ef4444">
-            <div class="section-title" style="color:#991b1b;border-color:#fee2e2">⚠️ Weaknesses</div>
-            <ul style="list-style:none;font-size:12px;line-height:1.8">${overview.weaknessesSummary.map((w: string) => `<li style="color:#991b1b">⚠️ ${esc(w)}</li>`).join('')}</ul>
-        </div>` : ''}
-    </div>` : ''}
-
-    <!-- RISK ALERTS -->
-    ${overview?.riskAlerts?.length ? `<div class="card" style="border-left:4px solid #f59e0b;background:#fffbeb">
-        <div class="section-title" style="color:#92400e;border-color:#fde68a">🚨 Risk Alerts</div>
-        <ul style="list-style:none;font-size:12px;line-height:1.8">${overview.riskAlerts.map((a: string) => `<li style="color:#92400e">🚨 ${esc(a)}</li>`).join('')}</ul>
-    </div>` : ''}
-
-    <!-- ACTION ITEMS -->
-    ${issueCards ? `<div class="card">
-        <div class="section-title">🎯 Priority Action Items</div>
-        ${issueCards}
-        ${actions?.quickWins?.length ? `<div style="margin-top:12px"><strong style="font-size:11px;color:#059669">⚡ Quick Wins:</strong><ul style="list-style:none;font-size:11px;margin-top:4px">${actions.quickWins.map((w: string) => `<li style="margin:3px 0;color:#065f46">→ ${esc(w)}</li>`).join('')}</ul></div>` : ''}
-        ${actions?.longTermStrategies?.length ? `<div style="margin-top:8px"><strong style="font-size:11px;color:#4f46e5">🎯 Long-term Strategies:</strong><ul style="list-style:none;font-size:11px;margin-top:4px">${actions.longTermStrategies.map((s: string) => `<li style="margin:3px 0;color:#4338ca">→ ${esc(s)}</li>`).join('')}</ul></div>` : ''}
-    </div>` : ''}
-
-    <!-- MONTHLY TRENDS -->
-    ${trendRows ? `<div class="card">
-        <div class="section-title">📈 Monthly Trends (Last 12 Months)</div>
-        <table style="width:100%;border-collapse:collapse">
-            <thead><tr style="background:#f8fafc">
-                <th style="padding:8px 12px;text-align:left;font-size:10px;font-weight:700;text-transform:uppercase;color:#6b7280;border-bottom:2px solid #e5e7eb">Month</th>
-                <th style="padding:8px 12px;text-align:center;font-size:10px;font-weight:700;text-transform:uppercase;color:#6b7280;border-bottom:2px solid #e5e7eb">Reviews</th>
-                <th style="padding:8px 12px;text-align:center;font-size:10px;font-weight:700;text-transform:uppercase;color:#6b7280;border-bottom:2px solid #e5e7eb">Avg Rating</th>
-            </tr></thead>
-            <tbody>${trendRows}</tbody>
-        </table>
-        ${temporal?.busiestDay ? `<div style="margin-top:10px;font-size:11px;color:#6b7280">Busiest Day: <strong>${temporal.busiestDay}</strong> · Review Acceleration: <strong>${temporal.reviewAcceleration ?? 'N/A'}</strong></div>` : ''}
-    </div>` : ''}
-
-    <!-- ====== FLAGGED REVIEWS ====== -->
-    ${flaggedReviews.length > 0 ? `<div class="page-break"></div>
-    <div class="card" style="border-left:4px solid #ef4444">
-        <div class="section-title" style="color:#991b1b;border-color:#fee2e2">⚠️ Flagged Reviews (${flaggedReviews.length} suspicious)</div>
-        <p style="font-size:11px;color:#6b7280;margin-bottom:12px">Reviews with a fake score of 50/100 or higher. These may be fake, incentivized, or from suspicious accounts.</p>
-        ${flaggedReviews.map(r => reviewCard(r, true)).join('')}
-    </div>` : ''}
-
-    <!-- ====== UNRESPONDED NEGATIVE REVIEWS ====== -->
-    ${unrespondedNegative.length > 0 ? `<div class="page-break"></div>
-    <div class="card" style="border-left:4px solid #f59e0b">
-        <div class="section-title" style="color:#92400e;border-color:#fde68a">📢 Unresponded Negative Reviews (${unrespondedNegative.length} reviews)</div>
-        <p style="font-size:11px;color:#6b7280;margin-bottom:12px">These 1-2 star reviews have no owner response. Responding quickly can recover customer relationships and show potential customers you care.</p>
-        ${unrespondedNegative.slice(0, 30).map(r => reviewCard(r, false)).join('')}
-        ${unrespondedNegative.length > 30 ? `<div style="text-align:center;padding:12px;color:#6b7280;font-size:11px">... and ${unrespondedNegative.length - 30} more unresponded negative reviews</div>` : ''}
-    </div>` : ''}
-
-    <!-- ====== ALL REVIEWS LISTING ====== -->
-    <div class="page-break"></div>
-    <div class="card">
-        <div class="section-title">📋 Complete Review Listing (${reviews.length} reviews)</div>
-        <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:16px;font-size:11px;text-align:center">
-            <div style="padding:8px;background:#ecfdf5;border-radius:8px"><strong style="color:#059669">${reviews.filter((r: any) => r.rating >= 4).length}</strong><div style="color:#059669;font-size:9px">4-5 Stars</div></div>
-            <div style="padding:8px;background:#f3f4f6;border-radius:8px"><strong style="color:#6b7280">${reviews.filter((r: any) => r.rating === 3).length}</strong><div style="color:#6b7280;font-size:9px">3 Stars</div></div>
-            <div style="padding:8px;background:#fee2e2;border-radius:8px"><strong style="color:#dc2626">${reviews.filter((r: any) => r.rating <= 2).length}</strong><div style="color:#dc2626;font-size:9px">1-2 Stars</div></div>
-            <div style="padding:8px;background:#eff6ff;border-radius:8px"><strong style="color:#2563eb">${respondedCount}</strong><div style="color:#2563eb;font-size:9px">With Response</div></div>
-        </div>
-        ${reviews.slice(0, 100).map((r: any) => reviewCard(r, false)).join('')}
-        ${reviews.length > 100 ? `<div style="text-align:center;padding:16px;color:#6b7280;font-size:12px;font-weight:600">Showing first 100 of ${reviews.length} reviews. Full data available in XLSX/JSON export.</div>` : ''}
-    </div>
-
-    <!-- FOOTER -->
-    <div style="text-align:center;padding:20px;color:#9ca3af;font-size:10px;border-top:1px solid #e5e7eb;margin-top:20px">
-        <div style="font-weight:700;color:#7c3aed;margin-bottom:4px">GBP Rank Tracker Review Intelligence</div>
-        Generated on ${new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })} · 150+ Metric Deep Analysis · Powered by vdesignu.com
-    </div>
-
-    </body></html>`);
-
-    printWin.document.close();
-    setTimeout(() => { printWin.print(); }, 800);
+function save(blob: Blob, fileName: string) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 

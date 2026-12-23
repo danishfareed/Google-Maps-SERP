@@ -17,6 +17,21 @@ export function getElectronLaunchDefaults(): Partial<LaunchOptions> {
 }
 
 /**
+ * User agent of a regular desktop Chrome on this machine, carrying the version
+ * of the Chromium that is actually running. A hard-coded version goes stale with
+ * every browser update and then contradicts what the page can observe.
+ */
+export function desktopUserAgent(browser: Browser): string {
+    const major = browser.version().split('.')[0];
+    const platform = process.platform === 'win32'
+        ? 'Windows NT 10.0; Win64; x64'
+        : process.platform === 'darwin'
+            ? 'Macintosh; Intel Mac OS X 10_15_7'
+            : 'X11; Linux x86_64';
+    return `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+}
+
+/**
  * Launch Chromium, translating Playwright's "Executable doesn't exist" error
  * into something a user can act on.
  *
@@ -32,9 +47,9 @@ export async function launchChromium(options: LaunchOptions): Promise<Browser> {
         const message = String(err?.message || err);
         if (/Executable doesn't exist|Please run the following command/i.test(message)) {
             throw new Error(
-                'The browser engine is still being downloaded (one-time setup, ~130MB). ' +
+                'The browser engine is still being downloaded (one-time setup, about 100 MB). ' +
                 'Please wait for it to finish and try again. ' +
-                'If this persists, restart the app to retry the download.'
+                'If the download failed, retry it from the notice in the bottom right corner.'
             );
         }
         throw err;

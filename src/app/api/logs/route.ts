@@ -5,7 +5,7 @@ import { logger } from '@/lib/logger';
 export async function GET(req: Request) {
     try {
         const { searchParams } = new URL(req.url);
-        const limit = parseInt(searchParams.get('limit') || '50');
+        const limit = Math.min(Math.max(parseInt(searchParams.get('limit') || '') || 50, 1), 1000);
         const level = searchParams.get('level');
         const source = searchParams.get('source');
 
@@ -31,6 +31,7 @@ export async function DELETE() {
         await prisma.systemLog.deleteMany({});
         return NextResponse.json({ success: true });
     } catch (error) {
+        logger.error('Clearing the logs failed', 'SYSTEM', { error: String(error) });
         return NextResponse.json({ success: false }, { status: 500 });
     }
 }

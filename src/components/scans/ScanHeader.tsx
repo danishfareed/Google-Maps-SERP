@@ -1,110 +1,137 @@
 import { Badge, Button } from '@/components/ui';
-import { Download, Share2, StopCircle, Trash2, MapPin, Calendar, ChevronLeft, RefreshCw, Clock, XCircle } from 'lucide-react';
+import { Download, ClipboardCopy, StopCircle, Trash2, MapPin, Calendar, ChevronLeft, RefreshCw, Clock, XCircle, CopyPlus, Grid, RotateCcw } from 'lucide-react';
 import Link from 'next/link';
+import { gridLabel, isActive, type ReportScan } from './reportData';
+import { StatusBadge } from './StatusBadge';
 
 interface ScanHeaderProps {
-    scan: any;
+    scan: ReportScan;
+    pinCount: number;
+    /** Pins of the current run without data; offered for another try. */
+    openPins: number;
+    /** The action in progress, which blocks the others. */
+    busy: string | null;
+    canExport: boolean;
     onStop: () => void;
     onRerun: () => void;
+    onResume: () => void;
     onDelete: () => void;
     onExportXLSX: () => void;
     onExportPDF: () => void;
-    onShare: () => void;
-    onCancelSchedule?: () => void;
+    onCopySummary: () => void;
+    onCancelSchedule: () => void;
 }
 
-function formatNextRun(nextRun: string | null) {
+function formatNextRun(nextRun: string | null | undefined, active: boolean) {
     if (!nextRun) return null;
     const date = new Date(nextRun);
-    const now = new Date();
-    const diffMs = date.getTime() - now.getTime();
-    if (diffMs < 0) return 'Overdue — will trigger soon';
-    if (diffMs < 60_000) return 'Less than a minute';
+    const diffMs = date.getTime() - Date.now();
+    if (diffMs < 0) return active ? 'after this run' : 'due now';
+    if (diffMs < 60_000) return 'in less than a minute';
     if (diffMs < 3600_000) return `in ${Math.round(diffMs / 60_000)} min`;
-    if (diffMs < 86400_000) return `in ${Math.round(diffMs / 3600_000)} hours`;
+    if (diffMs < 86400_000) return `in ${Math.round(diffMs / 3600_000)} h`;
     return date.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
 
-export function ScanHeader({ scan, onStop, onRerun, onDelete, onExportXLSX, onExportPDF, onShare, onCancelSchedule }: ScanHeaderProps) {
-    const isScheduled = scan.frequency && scan.frequency !== 'ONCE';
-    const nextRunText = formatNextRun(scan.nextRun);
+export function ScanHeader({
+    scan, pinCount, openPins, busy, canExport,
+    onStop, onRerun, onResume, onDelete, onExportXLSX, onExportPDF, onCopySummary, onCancelSchedule,
+}: ScanHeaderProps) {
+    const isScheduled = Boolean(scan.frequency && scan.frequency !== 'ONCE');
+    const active = isActive(scan.status);
+    const nextRunText = formatNextRun(scan.nextRun, active);
+    const blocked = busy !== null;
+
     return (
-        <div className="flex items-center justify-between">
-            <div className="flex items-center gap-4">
-                <Link href="/scans" className="w-8 h-8 rounded-full bg-white border border-gray-200 flex items-center justify-center hover:bg-gray-50 transition-colors">
+        <header className="flex flex-wrap items-start justify-between gap-4">
+            <div className="flex items-start gap-3 sm:gap-4 min-w-0">
+                <Link
+                    href="/scans"
+                    aria-label="Back to all scans"
+                    className="mt-1 w-8 h-8 shrink-0 rounded-full bg-white border border-gray-200 flex items-center justify-center hover:bg-gray-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                >
                     <ChevronLeft size={16} className="text-gray-600" />
                 </Link>
-                <div>
+                <div className="min-w-0">
                     <div className="flex items-center gap-3 mb-2">
-                        <div className="w-10 h-10 rounded-xl bg-blue-600 flex items-center justify-center text-white shadow-lg shadow-blue-200">
+                        <div className="w-10 h-10 shrink-0 rounded-xl bg-blue-600 flex items-center justify-center text-white shadow-lg shadow-blue-200">
                             <MapPin size={20} />
                         </div>
-                        <div className="flex flex-col">
-                            <h1 className="text-2xl font-black text-gray-900 uppercase tracking-tight leading-none mb-1">
+                        <div className="min-w-0">
+                            <h1 className="text-xl sm:text-2xl font-black text-gray-900 uppercase tracking-tight leading-tight break-words">
                                 {scan.keyword}
                             </h1>
-                            {scan.businessName && (
-                                <p className="text-xs font-black text-blue-600 uppercase tracking-widest opacity-80">
-                                    Tracking: {scan.businessName}
-                                </p>
-                            )}
+                            <p className={`text-xs font-bold break-words ${scan.businessName ? 'text-blue-700' : 'text-gray-500'}`}>
+                                {scan.businessName ? `Tracking: ${scan.businessName}` : 'No target set'}
+                            </p>
                         </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                        <Badge variant={scan.status === 'COMPLETED' ? 'success' : 'blue'} className="font-bold text-[10px] uppercase">{scan.status}</Badge>
-                        <p className="text-xs text-gray-500 font-medium flex items-center gap-4">
-                            <span className="flex items-center gap-1.5"><MapPin size={12} className="text-blue-500" /> {scan.centerLat.toFixed(4)}, {scan.centerLng.toFixed(4)}</span>
-                            <span className="flex items-center gap-1.5"><Calendar size={12} className="text-blue-500" /> {new Date(scan.createdAt).toDateString()}</span>
-                        </p>
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-gray-600 font-medium">
+                        <StatusBadge status={scan.status} />
+                        <span className="flex items-center gap-1.5"><Grid size={12} className="text-blue-500" /> {gridLabel(scan)}, {pinCount} {pinCount === 1 ? 'pin' : 'pins'}, {scan.radius} km</span>
+                        <span className="flex items-center gap-1.5"><MapPin size={12} className="text-blue-500" /> {scan.centerLat.toFixed(4)}, {scan.centerLng.toFixed(4)}</span>
+                        <span className="flex items-center gap-1.5"><Calendar size={12} className="text-blue-500" /> {new Date(scan.createdAt).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })}</span>
                     </div>
-                    {/* Schedule Info */}
                     {isScheduled && (
-                        <div className="flex items-center gap-3 mt-1">
-                            <Badge variant="blue" className="font-black text-[9px] uppercase tracking-widest px-2 py-0.5">
+                        <div className="flex flex-wrap items-center gap-3 mt-2">
+                            <Badge variant="blue" className="text-[10px] uppercase tracking-wide">
                                 <RefreshCw className="w-3 h-3 mr-1" />
                                 {scan.frequency}
                             </Badge>
                             {nextRunText && (
-                                <span className="text-xs text-gray-500 font-medium flex items-center gap-1.5">
+                                <span className="text-xs text-gray-600 font-medium flex items-center gap-1.5">
                                     <Clock size={12} className="text-blue-500" />
-                                    Next run: {nextRunText}
+                                    Next run {nextRunText}
                                 </span>
                             )}
-                            {onCancelSchedule && (
-                                <button
-                                    onClick={onCancelSchedule}
-                                    className="text-[10px] font-bold text-red-500 hover:text-red-700 flex items-center gap-1 uppercase tracking-wider transition-colors"
-                                >
-                                    <XCircle size={12} />
-                                    Cancel Schedule
-                                </button>
-                            )}
+                            <button
+                                type="button"
+                                onClick={onCancelSchedule}
+                                disabled={blocked}
+                                className="text-xs font-bold text-red-600 hover:text-red-800 hover:underline flex items-center gap-1 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 disabled:opacity-50"
+                            >
+                                <XCircle size={12} />
+                                Cancel schedule
+                            </button>
                         </div>
                     )}
                 </div>
             </div>
-            <div className="flex items-center gap-2">
-                <Button variant="outline" size="sm" onClick={onRerun} className="bg-emerald-50 text-emerald-600 border-emerald-200 hover:bg-emerald-100 font-bold">
-                    <RefreshCw size={14} className="mr-2" /> Rerun
-                </Button>
-                {(scan.status === 'RUNNING' || scan.status === 'PENDING') && (
-                    <Button variant="destructive" size="sm" onClick={onStop}>
-                        <StopCircle size={14} className="mr-2" /> Stop Scan
+            <div className="flex flex-wrap items-center gap-2">
+                {active ? (
+                    <Button variant="destructive" size="sm" onClick={onStop} isLoading={busy === 'stop'} disabled={blocked}>
+                        {busy !== 'stop' && <StopCircle size={14} />} Stop Scan
                     </Button>
+                ) : (
+                    <>
+                        {openPins > 0 && (
+                            <Button size="sm" onClick={onResume} isLoading={busy === 'resume'} disabled={blocked} title="Searches only the pins without data and keeps the rest of this run">
+                                {busy !== 'resume' && <RotateCcw size={14} />} Scan {openPins} missing {openPins === 1 ? 'pin' : 'pins'}
+                            </Button>
+                        )}
+                        <Button variant="outline" size="sm" onClick={onRerun} isLoading={busy === 'rerun'} disabled={blocked} className="bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100 font-bold">
+                            {busy !== 'rerun' && <RefreshCw size={14} />} Rerun
+                        </Button>
+                    </>
                 )}
-                <Button variant="outline" size="sm" onClick={onDelete} className="text-red-500 hover:text-red-700 hover:bg-red-50 border-red-200">
-                    <Trash2 size={14} className="mr-2" /> Delete
+                <Button asChild variant="outline" size="sm">
+                    <Link href={`/scans/new?from=${encodeURIComponent(scan.id)}`} title="New scan with the same settings, where you can add or remove pins">
+                        <CopyPlus size={14} /> Duplicate
+                    </Link>
                 </Button>
-                <div className="flex gap-1">
-                    <Button variant="outline" size="sm" onClick={onExportXLSX}>
-                        <Download size={14} className="mr-2" /> XLSX
-                    </Button>
-                    <Button variant="outline" size="sm" onClick={onExportPDF}>
-                        <Download size={14} className="mr-2" /> PDF
-                    </Button>
-                </div>
-                <Button variant="outline" size="sm" onClick={onShare}><Share2 size={14} className="mr-2" /> Share</Button>
+                <Button variant="outline" size="sm" onClick={onExportXLSX} isLoading={busy === 'xlsx'} disabled={blocked || !canExport} aria-label="Download Excel file">
+                    {busy !== 'xlsx' && <Download size={14} />} XLSX
+                </Button>
+                <Button variant="outline" size="sm" onClick={onExportPDF} isLoading={busy === 'pdf'} disabled={blocked || !canExport} aria-label="Download PDF report">
+                    {busy !== 'pdf' && <Download size={14} />} PDF
+                </Button>
+                <Button variant="outline" size="sm" onClick={onCopySummary} disabled={!canExport} title="Copy the key figures as text">
+                    <ClipboardCopy size={14} /> Copy Summary
+                </Button>
+                <Button variant="outline" size="sm" onClick={onDelete} isLoading={busy === 'delete'} disabled={blocked} className="text-red-600 hover:text-red-700 hover:bg-red-50 border-red-200">
+                    {busy !== 'delete' && <Trash2 size={14} />} Delete
+                </Button>
             </div>
-        </div>
+        </header>
     );
 }

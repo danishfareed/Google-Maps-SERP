@@ -1,5 +1,8 @@
 name: Build Desktop App
 
+# A tag such as v1.10.0 builds every installer, starts each packaged app to see
+# that it works, and only then publishes the release. Started by hand, the
+# workflow does everything except publishing.
 on:
   push:
     tags:
@@ -7,114 +10,231 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build-desktop-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            platform: mac
-          - os: windows-latest
-            platform: win
-
-    runs-on: ${{ matrix.os }}
-
-    env:
-      NODE_OPTIONS: '--max-old-space-size=4096'
-      DATABASE_URL: 'file:./prisma/dev.db'
-
+  prepare:
+    name: Check code, build postal data
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
 
-      - name: Install Python setuptools (macOS)
-        if: runner.os == 'macOS'
-        run: pip3 install setuptools --break-system-packages || pip3 install setuptools || true
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Generate Prisma client
-        run: npx prisma generate
-
-      - name: Create database for build
-        run: npx prisma db push --skip-generate --accept-data-loss
-
-      - name: Build Next.js
-        run: npx next build
-
-      - name: Verify standalone output exists
+      - name: The tag matches the version in package.json
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
-          node -e "const fs=require('fs'); if(!fs.existsSync('.next/standalone/server.js')){console.error('ERROR: standalone server.js missing - Next.js build did not produce standalone output');process.exit(1);} console.log('Standalone output verified.');"
+          version="v$(node -p "require('./package.json').version")"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME, but package.json has $version"
+            exit 1
+          fi
 
-      - name: Copy static assets
-        run: node scripts/copy-static.js
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
 
-      - name: Compile Electron TypeScript
-        run: npm run electron:compile
+      # GeoNames updates daily; once a month is recent enough.
+      - name: Month
+        id: month
+        run: echo "value=$(date +%Y-%m)" >> "$GITHUB_OUTPUT"
 
-      # Guards the packaging/wiring bugs behind issues #6-#26: missing splash
-      # asset, CSP-blocked map tiles, npx-based browser install, stale browser
-      # path table. These only break in the installed app, never in dev.
-      - name: Verify build invariants
-        run: npm run verify
-
-      - name: Rebuild better-sqlite3 for Electron
-        run: npx @electron/rebuild -f -w better-sqlite3
-
-      - name: Create empty data/postal directory
-        run: node -e "require('fs').mkdirSync('data/postal',{recursive:true})"
-
-      - name: Build Electron app (macOS)
-        if: matrix.platform == 'mac'
-        run: npx electron-builder --mac --publish always
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Ad-hoc sign with "-" identity — no Apple account needed.
-          # Prevents "app is damaged" Gatekeeper error on macOS 13+.
-          CSC_IDENTITY_AUTO_DISCOVERY: false
-
-      - name: Build Electron app (Windows)
-        if: matrix.platform == 'win'
-        run: npx electron-builder --win --publish always
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  update-release:
-    needs: build
-    runs-on: ubuntu-latest
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-    steps:
-      - name: Update release notes
-        uses: actions/github-script@v7
+      - name: Postal codes from an earlier build
+        id: postal
+        uses: actions/cache@v6
         with:
-          script: |
-            const tag = context.ref.replace('refs/tags/', '');
-            const { data: releases } = await github.rest.repos.listReleases({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              per_page: 20,
-            });
-            // listReleases returns both published and draft releases for authenticated requests
-            const release = releases.find(r => r.tag_name === tag);
-            if (release) {
-              await github.rest.repos.updateRelease({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                release_id: release.id,
-                draft: false,
-                body: `## Download\n\n| Platform | Download |\n|----------|----------|\n| macOS | [Download DMG](https://github.com/${context.repo.owner}/${context.repo.repo}/releases/download/${tag}/GBP-Rank-Tracker-${tag.replace('v','')}.dmg) |\n| Windows | [Download Installer](https://github.com/${context.repo.owner}/${context.repo.repo}/releases/download/${tag}/GBP-Rank-Tracker-Setup-${tag.replace('v','')}.exe) |\n\n---\n\n${release.body || ''}`,
-              });
-            } else {
-              core.warning(`No release found for tag ${tag} — it may still be uploading. Check GitHub Releases.`);
-            }
+          path: data/postal
+          key: postal-${{ hashFiles('scripts/build-postal-data.js') }}-${{ steps.month.outputs.value }}
+          restore-keys: postal-${{ hashFiles('scripts/build-postal-data.js') }}-
+
+      - name: Build postal codes
+        if: steps.postal.outputs.cache-hit != 'true'
+        run: |
+          if node scripts/build-postal-data.js --download; then exit 0; fi
+          echo "::warning::GeoNames could not be read, using the data of an earlier build"
+          node scripts/build-postal-data.js --check
+
+      - name: Verify postal codes
+        run: node scripts/build-postal-data.js --check
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: postal-data
+          path: data/postal
+          if-no-files-found: error
+          retention-days: 3
+
+  build:
+    name: ${{ matrix.name }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    # The release goes out without an optional build if that one fails.
+    continue-on-error: ${{ matrix.optional }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (Apple chip)
+            id: mac-arm64
+            os: macos-latest
+            builder: --mac --arm64
+            optional: false
+          - name: macOS (Intel)
+            id: mac-x64
+            os: macos-15-intel
+            # electron/updater.ts looks for this file name on Intel Macs
+            builder: --mac --x64 -c.mac.artifactName='GBP-Rank-Tracker-${version}-intel.${ext}'
+            optional: true
+          - name: Windows
+            id: win
+            os: windows-latest
+            builder: --win --x64
+            optional: false
+          - name: Linux
+            id: linux
+            os: ubuntu-latest
+            builder: --linux --x64
+            optional: false
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      NODE_OPTIONS: '--max-old-space-size=4096'
+      # Nothing is read from a database during the build
+      DATABASE_URL: 'file:./build-only.db'
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      # Only to avoid the download limit for anonymous requests
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: postal-data
+          path: data/postal
+
+      # Next.js, static files, Electron, then scripts/verify-build.js, which
+      # checks everything that breaks only in the installed app.
+      - name: Build
+        run: npm run electron:prepare
+
+      - name: Package
+        run: npx electron-builder ${{ matrix.builder }} --publish never
+
+      # Tests the app a user gets: taken out of the installer, with an empty
+      # data folder and a database of an old version.
+      - name: Smoke test (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          hdiutil attach dist-electron/*.dmg -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg"
+          cp -R "$RUNNER_TEMP/dmg/GBP Rank Tracker.app" "$RUNNER_TEMP/"
+          hdiutil detach "$RUNNER_TEMP/dmg"
+          node scripts/smoke-test.js "$RUNNER_TEMP/GBP Rank Tracker.app" --browser
+
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-Item dist-electron/GBP-Rank-Tracker-Setup-*.exe
+          Start-Process -FilePath $setup.FullName -ArgumentList '/S' -Wait
+          $app = Get-ChildItem "$env:LOCALAPPDATA/Programs" -Recurse -Filter 'GBP Rank Tracker.exe' | Select-Object -First 1
+          if (-not $app) { throw 'The installer did not install the app' }
+          node scripts/smoke-test.js $app.FullName --browser
+
+      - name: Smoke test (Linux package)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb ./dist-electron/*.deb
+          xvfb-run -a node scripts/smoke-test.js "$(readlink -f "$(command -v gbp-rank-tracker)")" --browser
+
+      - name: Smoke test (Linux AppImage)
+        if: runner.os == 'Linux'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1' # the runner has no FUSE
+        run: |
+          chmod +x dist-electron/*.AppImage
+          xvfb-run -a node scripts/smoke-test.js dist-electron/*.AppImage
+
+      # latest-mac.yml describes one file, and that is the one for Apple chips.
+      - name: Leave out the update file of the Intel build
+        if: matrix.id == 'mac-x64'
+        run: rm -f dist-electron/latest-mac.yml
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer-${{ matrix.id }}
+          path: |
+            dist-electron/*.dmg
+            dist-electron/*.exe
+            dist-electron/*.AppImage
+            dist-electron/*.deb
+            dist-electron/*.blockmap
+            dist-electron/latest*.yml
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: installer-*
+          path: release
+          merge-multiple: true
+
+      - name: All files are there
+        run: |
+          version="${TAG#v}"
+          ls -l release
+          for file in \
+            "GBP-Rank-Tracker-$version.dmg" "GBP-Rank-Tracker-Setup-$version.exe" \
+            "GBP-Rank-Tracker-$version.AppImage" "GBP-Rank-Tracker-$version.deb" \
+            latest-mac.yml latest.yml latest-linux.yml; do
+            [ -s "release/$file" ] || { echo "::error::$file is missing"; exit 1; }
+          done
+          [ -s "release/GBP-Rank-Tracker-$version-intel.dmg" ] || echo "::warning::This release has no file for Intel Macs"
+
+      # The release stays a draft until every file is uploaded. A half finished
+      # release would offer users an update that cannot be downloaded.
+      - name: Publish
+        run: |
+          node scripts/release-notes.js "$TAG" release > notes.md
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file notes.md
+          fi
+          gh release upload "$TAG" release/* --clobber
+          gh release edit "$TAG" --draft=false --latest

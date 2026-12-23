@@ -38,21 +38,9 @@ export function getResourcesDir(): string {
   return path.resolve(__dirname, '..');
 }
 
-/** Data directory containing postal/ JSON files */
+/** Data directory containing the postal/ files */
 export function getDataDir(): string {
   return path.join(getResourcesDir(), 'data');
-}
-
-/**
- * Next.js app directory — where .next/ and package.json live.
- * Packaged: inside resources (standalone output)
- * Dev: project root
- */
-export function getAppDir(): string {
-  if (isPackaged()) {
-    return path.join(process.resourcesPath, 'app');
-  }
-  return path.resolve(__dirname, '..');
 }
 
 /** Playwright browsers directory in userData */
@@ -61,47 +49,29 @@ export function getPlaywrightBrowsersPath(): string {
 }
 
 /**
- * Lazily load the bundled playwright-core.
+ * True when the browser the scanner launches is completely installed.
  *
- * playwright-core resolves PLAYWRIGHT_BROWSERS_PATH once, when the module is
- * first required — not on each call. Setting the env var here, immediately
- * before the first require, is what keeps it pointed at our userData folder
- * instead of the default ~/.cache/ms-playwright.
+ * Names and revision come from the bundled playwright-core, so this always asks
+ * for the build that the scanner will look for. `headless: true` runs the
+ * separate headless shell; the full browser is not needed. Playwright writes
+ * the marker file last, so an interrupted download does not count.
  */
-let playwrightCore: typeof import('playwright-core') | undefined;
-
-function loadPlaywrightCore(): typeof import('playwright-core') | undefined {
-  if (!playwrightCore) {
-    process.env.PLAYWRIGHT_BROWSERS_PATH = getPlaywrightBrowsersPath();
-    try {
-      playwrightCore = require('playwright-core');
-    } catch (err: any) {
-      console.error('[paths] playwright-core unavailable:', err?.message);
-      return undefined;
-    }
-  }
-  return playwrightCore;
-}
-
-/**
- * Find the Playwright chromium executable.
- *
- * Delegates to playwright-core rather than hardcoding directory names: the
- * layout is version-specific (1.58 ships Chrome-for-Testing builds under
- * chrome-win64 / chrome-mac-arm64 / chrome-linux64, where older releases used
- * chrome-win / chrome-mac). A stale hand-written table silently reported
- * "not installed" on every platform, so the app re-downloaded the browser on
- * every launch.
- */
-export function getChromiumExecutablePath(): string | undefined {
-  const pw = loadPlaywrightCore();
-  if (!pw) return undefined;
+export function isBrowserInstalled(): boolean {
   try {
-    const execPath = pw.chromium.executablePath();
-    return execPath && fs.existsSync(execPath) ? execPath : undefined;
+    const pkgDir = path.dirname(require.resolve('playwright-core/package.json'));
+    const { browsers } = JSON.parse(fs.readFileSync(path.join(pkgDir, 'browsers.json'), 'utf-8'));
+    const shell = browsers.find((b: any) => b.name === 'chromium-headless-shell');
+    const revisions = new Set<string>([shell.revision, ...Object.values<string>(shell.revisionOverrides || {})]);
+    const dir = getPlaywrightBrowsersPath();
+    if (!fs.existsSync(dir)) return false;
+    return fs.readdirSync(dir).some((name) => {
+      const match = name.match(/^chromium_headless_shell.*-(\d+)$/);
+      return match !== null && revisions.has(match[1])
+        && fs.existsSync(path.join(dir, name, 'INSTALLATION_COMPLETE'));
+    });
   } catch (err: any) {
-    console.error('[paths] Could not resolve chromium path:', err?.message);
-    return undefined;
+    console.error('[paths] Could not read the Playwright browser list:', err?.message);
+    return false;
   }
 }
 

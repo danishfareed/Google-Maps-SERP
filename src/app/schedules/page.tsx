@@ -1,204 +1,181 @@
 'use client';
 
-import { useState, useEffect } from 'react';
-import { Calendar, Clock, Plus, RefreshCw, Trash2, Loader2, AlertTriangle, CheckCircle, Pause } from 'lucide-react';
-import { Card, Button, Badge } from '@/components/ui';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
+import { Calendar, CalendarOff, Play, Plus } from 'lucide-react';
+import { Button, Card, Select, Skeleton } from '@/components/ui';
+import { PageHeader } from '@/components/layout/PageHeader';
+import { Notice, type NoticeContent } from '@/components/scans/Notice';
+import { gridLabel, isActive } from '@/components/scans/reportData';
+import { toListItem, type ScanListItem } from '@/components/scans/scanList';
+import { StatusBadge } from '@/components/scans/StatusBadge';
+import { usePolling } from '@/components/scans/usePolling';
 
-interface ScheduledScan {
-    id: string;
-    keyword: string;
-    businessName?: string;
-    frequency: string;
-    status: string;
-    gridSize: number;
-    radius: number;
-    centerLat: number;
-    centerLng: number;
-    nextRun: string | null;
-    createdAt: string;
+const HOUR = 3_600_000;
+
+function nextRunText(scan: ScanListItem): { text: string; relative: string } {
+    if (!scan.nextRun) return { text: 'Not set', relative: 'The time is set within a minute' };
+    const date = new Date(scan.nextRun);
+    const text = date.toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    const left = date.getTime() - Date.now();
+    if (left <= 0) return { text, relative: isActive(scan.status) ? 'Running now' : 'Due, starts within a minute' };
+    if (left < HOUR) return { text, relative: `in ${Math.max(1, Math.round(left / 60_000))} min` };
+    if (left < 48 * HOUR) return { text, relative: `in ${Math.round(left / HOUR)} h` };
+    return { text, relative: `in ${Math.round(left / (24 * HOUR))} days` };
 }
 
 export default function SchedulesPage() {
-    const [scans, setScans] = useState<ScheduledScan[]>([]);
-    const [loading, setLoading] = useState(true);
+    const [scans, setScans] = useState<ScanListItem[] | null>(null);
+    const [failed, setFailed] = useState(false);
+    const [busy, setBusy] = useState<string | null>(null);
+    const [notice, setNotice] = useState<NoticeContent | null>(null);
 
-    useEffect(() => {
-        fetchScheduledScans();
-        const interval = setInterval(fetchScheduledScans, 10000); // Refresh every 10s
-        return () => clearInterval(interval);
-    }, []);
-
-    async function fetchScheduledScans() {
+    const load = useCallback(async () => {
         try {
             const res = await fetch('/api/scans');
             const data = await res.json();
-            // Filter to only show recurring scans (DAILY or WEEKLY)
-            const recurring = (data.scans || []).filter(
-                (s: ScheduledScan) => s.frequency === 'DAILY' || s.frequency === 'WEEKLY'
-            );
-            setScans(recurring);
+            if (!res.ok) throw new Error(data.error);
+            setScans(data.scans.map(toListItem));
+            setFailed(false);
         } catch {
-            /* ignore */
+            setFailed(true);
+        }
+    }, []);
+    useEffect(() => { load(); }, [load]);
+    usePolling(load, 10_000, true);
+
+    const recurring = useMemo(() => (scans ?? [])
+        .filter(s => s.frequency === 'DAILY' || s.frequency === 'WEEKLY')
+        .sort((a, b) => (a.nextRun ?? '').localeCompare(b.nextRun ?? '')), [scans]);
+    const others = useMemo(() => (scans ?? []).filter(s => s.frequency === 'ONCE'), [scans]);
+
+    const send = async (scan: ScanListItem, url: string, init: RequestInit, done: string) => {
+        setBusy(scan.id);
+        setNotice(null);
+        try {
+            const res = await fetch(`/api/scans/${scan.id}${url}`, { headers: { 'Content-Type': 'application/json' }, ...init });
+            const data = await res.json().catch(() => ({}));
+            setNotice(res.ok ? { tone: 'success', text: done } : { tone: 'error', text: data.error || 'The change was not saved.' });
+            await load();
+        } catch {
+            setNotice({ tone: 'error', text: 'The app did not answer. Nothing was changed.' });
         } finally {
-            setLoading(false);
+            setBusy(null);
         }
-    }
+    };
 
-    function getStatusIcon(status: string) {
-        switch (status) {
-            case 'RUNNING': return <Loader2 className="w-4 h-4 text-blue-500 animate-spin" />;
-            case 'COMPLETED': return <CheckCircle className="w-4 h-4 text-emerald-500" />;
-            case 'FAILED': return <AlertTriangle className="w-4 h-4 text-red-500" />;
-            case 'STOPPED': return <Pause className="w-4 h-4 text-gray-400" />;
-            default: return <Clock className="w-4 h-4 text-amber-500" />;
-        }
-    }
-
-    function formatNextRun(nextRun: string | null) {
-        if (!nextRun) return 'Not scheduled';
-        const date = new Date(nextRun);
-        const now = new Date();
-        const diffMs = date.getTime() - now.getTime();
-
-        if (diffMs < 0) return 'Overdue — will trigger soon';
-        if (diffMs < 60_000) return 'Less than a minute';
-        if (diffMs < 3600_000) return `${Math.round(diffMs / 60_000)} min`;
-        if (diffMs < 86400_000) return `${Math.round(diffMs / 3600_000)} hours`;
-        return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-    }
+    const setFrequency = (scan: ScanListItem, frequency: string) => send(scan, '',
+        { method: 'PATCH', body: JSON.stringify({ frequency }) },
+        `"${scan.keyword}" now runs ${frequency === 'DAILY' ? 'every day' : 'every week'}.`);
+    const runNow = (scan: ScanListItem) => send(scan, '/rerun', { method: 'POST' }, `A new run of "${scan.keyword}" was started.`);
+    const cancel = (scan: ScanListItem) => {
+        if (!confirm(`Stop repeating "${scan.keyword}"? Its reports are kept.`)) return;
+        send(scan, '/cancel-schedule', { method: 'POST' }, `"${scan.keyword}" does not repeat any more.`);
+    };
 
     return (
-        <div className="max-w-7xl mx-auto space-y-8 animate-in fade-in duration-500">
-            <header className="flex flex-col md:flex-row justify-between items-start md:items-end gap-6">
-                <div>
-                    <div className="flex items-center gap-3 mb-2">
-                        <div className="w-10 h-10 rounded-xl bg-blue-600 flex items-center justify-center text-white shadow-lg shadow-blue-500/20">
-                            <Calendar size={20} />
-                        </div>
-                        <h1 className="text-2xl font-black text-gray-900 uppercase tracking-tight">Scan Schedules</h1>
+        <div className="max-w-7xl mx-auto space-y-6">
+            <PageHeader
+                icon={Calendar}
+                title="Schedules"
+                actions={<Button asChild><Link href="/scans/new"><Plus size={16} /> New Schedule</Link></Button>}
+            >
+                Scans that repeat every day or every week.
+            </PageHeader>
+
+            {notice && <Notice tone={notice.tone} onDismiss={() => setNotice(null)}>{notice.text}</Notice>}
+            {failed && (
+                <Notice tone="error" action={<button type="button" onClick={load} className="shrink-0 font-semibold underline">Try again</button>}>
+                    The schedules could not be loaded.
+                </Notice>
+            )}
+
+            {!scans ? !failed && (
+                <Card><div className="space-y-4">{[1, 2, 3].map(i => <Skeleton key={i} className="h-6 w-full" />)}</div></Card>
+            ) : recurring.length === 0 ? (
+                <Card>
+                    <div className="py-14 flex flex-col items-center text-center">
+                        <Calendar size={36} className="text-gray-300 mb-4" />
+                        <h2 className="text-lg font-bold text-gray-900">Nothing is scheduled</h2>
+                        <p className="mt-1 mb-6 text-sm text-gray-600 max-w-md">
+                            A scan that repeats shows how rankings develop over time. Choose Daily or Weekly when you create one{others.length > 0 && ', or repeat an existing scan below'}.
+                        </p>
+                        <Button asChild><Link href="/scans/new"><Plus size={16} /> New Ranking Report</Link></Button>
                     </div>
-                    <p className="text-xs text-gray-500 font-bold ml-1 uppercase tracking-widest opacity-70">Automated Recurring Intelligence</p>
-                </div>
-                <Link href="/scans/new">
-                    <Button className="h-11 px-6 bg-blue-600 hover:bg-blue-700 shadow-lg shadow-blue-500/20 font-black uppercase text-xs tracking-widest">
-                        <Plus className="mr-2 w-4 h-4" /> New Schedule
-                    </Button>
-                </Link>
-            </header>
+                </Card>
+            ) : (
+                <Card noPadding className="overflow-hidden">
+                    <ul className="divide-y divide-gray-100">
+                        {recurring.map(scan => {
+                            const next = nextRunText(scan);
+                            return (
+                                <li key={scan.id} className="px-4 sm:px-6 py-4 grid gap-3 items-center sm:grid-cols-2 lg:grid-cols-[minmax(0,1fr)_11rem_8.5rem_auto]">
+                                    <div className="min-w-0">
+                                        <div className="flex items-center gap-2">
+                                            <Link href={`/scans/${scan.id}`} className="font-semibold text-gray-900 hover:text-blue-700 truncate">{scan.keyword}</Link>
+                                            <StatusBadge status={scan.status} />
+                                        </div>
+                                        <p className="text-xs text-gray-500 truncate">{[scan.businessName, `${gridLabel(scan)}, ${scan.pinCount} pins`].filter(Boolean).join(' - ')}</p>
+                                    </div>
+                                    <div className="text-sm">
+                                        <p className="text-gray-900">{next.text}</p>
+                                        <p className="text-xs text-gray-500">{next.relative}</p>
+                                    </div>
+                                    <Select aria-label={`How often "${scan.keyword}" runs`} value={scan.frequency} disabled={busy === scan.id} onChange={e => setFrequency(scan, e.target.value)}>
+                                        <option value="DAILY">Every day</option>
+                                        <option value="WEEKLY">Every week</option>
+                                    </Select>
+                                    <div className="flex gap-2 sm:justify-end">
+                                        <Button variant="secondary" size="sm" disabled={busy === scan.id || isActive(scan.status)} onClick={() => runNow(scan)}><Play size={14} /> Run now</Button>
+                                        <Button variant="ghost" size="sm" disabled={busy === scan.id} onClick={() => cancel(scan)} className="hover:text-red-600 hover:bg-red-50"><CalendarOff size={14} /> Stop repeating</Button>
+                                    </div>
+                                </li>
+                            );
+                        })}
+                    </ul>
+                </Card>
+            )}
 
-            <main className="space-y-8">
-                {loading ? (
-                    <Card className="text-center py-24 border-none shadow-xl ring-1 ring-gray-200 bg-white">
-                        <Loader2 className="w-8 h-8 text-blue-500 animate-spin mx-auto mb-4" />
-                        <p className="text-gray-400 text-sm font-medium">Loading schedules...</p>
-                    </Card>
-                ) : scans.length === 0 ? (
-                    <Card className="text-center py-24 border-none shadow-xl ring-1 ring-gray-200 bg-white">
-                        <div className="w-20 h-20 mx-auto mb-6 rounded-2xl bg-gray-50 flex items-center justify-center ring-1 ring-gray-100">
-                            <Calendar className="w-10 h-10 text-gray-300" />
-                        </div>
-                        <h2 className="text-2xl font-black text-gray-900 uppercase tracking-tight mb-3">No Active Schedules</h2>
-                        <p className="text-gray-400 max-w-md mx-auto mb-8 font-medium italic leading-relaxed">
-                            Set up automated scans to track your rankings over time.
-                            Create a new tracker with a Daily or Weekly frequency to get started.
-                        </p>
-                        <Link href="/scans/new">
-                            <Button className="bg-blue-600 hover:bg-blue-700 font-black uppercase text-xs tracking-widest px-8 h-12">Create Scheduled Tracker</Button>
-                        </Link>
-                    </Card>
-                ) : (
-                    <Card noPadding className="overflow-hidden border-none shadow-xl ring-1 ring-gray-200">
-                        <div className="overflow-x-auto">
-                            <table className="w-full text-left border-collapse">
-                                <thead>
-                                    <tr className="bg-gray-50/50 border-b border-gray-100">
-                                        <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Status</th>
-                                        <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Keyword / Business</th>
-                                        <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Frequency</th>
-                                        <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Next Run</th>
-                                        <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Configuration</th>
-                                        <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest text-right">Actions</th>
-                                    </tr>
-                                </thead>
-                                <tbody className="divide-y divide-gray-50">
-                                    {scans.map(scan => (
-                                        <tr key={scan.id} className="group hover:bg-blue-50/30 transition-colors">
-                                            <td className="px-6 py-4">
-                                                <div className="flex items-center gap-2">
-                                                    {getStatusIcon(scan.status)}
-                                                    <Badge variant={
-                                                        scan.status === 'COMPLETED' ? 'success' :
-                                                            scan.status === 'RUNNING' ? 'blue' :
-                                                                scan.status === 'FAILED' ? 'destructive' : 'default'
-                                                    } className="font-black text-[9px] uppercase tracking-widest px-2 py-0.5">
-                                                        {scan.status}
-                                                    </Badge>
-                                                </div>
-                                            </td>
-                                            <td className="px-6 py-4">
-                                                <Link href={`/scans/${scan.id}`} className="block group/link">
-                                                    <div className="font-bold text-gray-900 group-hover/link:text-blue-600 transition-colors">
-                                                        {scan.keyword}
-                                                    </div>
-                                                    {scan.businessName && (
-                                                        <div className="text-[10px] text-gray-400 font-medium mt-0.5 truncate max-w-[200px]">
-                                                            {scan.businessName}
-                                                        </div>
-                                                    )}
-                                                </Link>
-                                            </td>
-                                            <td className="px-6 py-4">
-                                                <Badge variant="blue" className="font-black text-[9px] uppercase tracking-widest px-2 py-0.5">
-                                                    <RefreshCw className="w-3 h-3 mr-1" />
-                                                    {scan.frequency}
-                                                </Badge>
-                                            </td>
-                                            <td className="px-6 py-4">
-                                                <div className="flex items-center gap-2 text-xs text-gray-600 font-medium">
-                                                    <Clock className="w-3.5 h-3.5 text-gray-400" />
-                                                    {formatNextRun(scan.nextRun)}
-                                                </div>
-                                            </td>
-                                            <td className="px-6 py-4">
-                                                <div className="text-[11px] text-gray-500 font-medium">
-                                                    {scan.gridSize}×{scan.gridSize} grid • {scan.radius}km
-                                                </div>
-                                            </td>
-                                            <td className="px-6 py-4 text-right">
-                                                <Link href={`/scans/${scan.id}`}>
-                                                    <Button variant="ghost" size="sm" className="h-8 px-3 text-[10px] font-black uppercase tracking-widest hover:bg-blue-50 hover:text-blue-600">
-                                                        View Results
-                                                    </Button>
-                                                </Link>
-                                            </td>
-                                        </tr>
-                                    ))}
-                                </tbody>
-                            </table>
-                        </div>
-                    </Card>
-                )}
-            </main>
+            {others.length > 0 && (
+                <RepeatExisting scans={others} busy={busy !== null} onSchedule={(scan, frequency) => setFrequency(scan, frequency)} />
+            )}
 
-            {/* Feature Preview */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                {[
-                    { icon: Clock, title: 'Automated Tracking', desc: 'Scans run automatically at set intervals without manual intervention.', color: 'text-blue-500', bg: 'bg-blue-50' },
-                    { icon: RefreshCw, title: 'Rank Alerts', desc: 'Get notified when your rankings change significantly.', color: 'text-rose-500', bg: 'bg-rose-50' },
-                    { icon: Calendar, title: 'Historical Trends', desc: 'Compare your performance across different time periods.', color: 'text-emerald-500', bg: 'bg-emerald-50' }
-                ].map((feature, i) => (
-                    <Card key={i} className="p-8 border-none shadow-lg ring-1 ring-gray-200 bg-white hover:ring-blue-500/30 transition-all">
-                        <div className={`w-12 h-12 rounded-xl ${feature.bg} ${feature.color} flex items-center justify-center mb-6`}>
-                            <feature.icon size={24} />
-                        </div>
-                        <h3 className="text-lg font-black text-gray-900 uppercase tracking-tight mb-2">{feature.title}</h3>
-                        <p className="text-sm text-gray-500 font-medium leading-relaxed">
-                            {feature.desc}
-                        </p>
-                    </Card>
-                ))}
-            </div>
+            <p className="text-sm text-gray-600">
+                Scheduled scans run while the app is open. A run that was missed because the app was closed is caught up once, soon after the next start.
+                Changes in the average position appear as <Link href="/" className="text-blue-600 hover:underline">alerts on the dashboard</Link>.
+            </p>
         </div>
+    );
+}
+
+function RepeatExisting({ scans, busy, onSchedule }: { scans: ScanListItem[]; busy: boolean; onSchedule: (scan: ScanListItem, frequency: string) => void }) {
+    const [scanId, setScanId] = useState('');
+    const [frequency, setFrequency] = useState('WEEKLY');
+    const scan = scans.find(s => s.id === scanId);
+
+    return (
+        <Card noPadding className="p-4 sm:p-6">
+            <h2 className="font-bold text-gray-900 mb-3">Repeat an existing scan</h2>
+            <form
+                className="flex flex-col sm:flex-row gap-2"
+                onSubmit={e => { e.preventDefault(); if (scan) { onSchedule(scan, frequency); setScanId(''); } }}
+            >
+                <div className="flex-1 min-w-0">
+                    <Select aria-label="Scan to repeat" value={scan ? scanId : ''} onChange={e => setScanId(e.target.value)}>
+                        <option value="">Choose a scan</option>
+                        {scans.map(s => (
+                            <option key={s.id} value={s.id}>{[s.keyword, s.businessName, gridLabel(s)].filter(Boolean).join(' - ')}</option>
+                        ))}
+                    </Select>
+                </div>
+                <div className="sm:w-40">
+                    <Select aria-label="How often" value={frequency} onChange={e => setFrequency(e.target.value)}>
+                        <option value="WEEKLY">Every week</option>
+                        <option value="DAILY">Every day</option>
+                    </Select>
+                </div>
+                <Button type="submit" disabled={!scan || busy}>Schedule</Button>
+            </form>
+        </Card>
     );
 }

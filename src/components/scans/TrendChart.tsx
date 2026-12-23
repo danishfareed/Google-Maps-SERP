@@ -16,136 +16,111 @@ import { TrendingUp, TrendingDown, Minus, RefreshCw } from 'lucide-react';
 
 interface TrendPoint {
     date: string;
-    avgRank: number;
-    top3Count: number;
+    avgRank: number | null;
+    coverage?: number;
     scanId: string;
 }
 
 interface TrendChartProps {
+    scanId: string;
     keyword: string;
     businessName: string;
-    currentScanId: string;
+    /** Changes when there is a new run to include. */
+    refreshKey: string;
 }
 
-export function TrendChart({ keyword, businessName, currentScanId }: TrendChartProps) {
-    const [data, setData] = useState<TrendPoint[]>([]);
-    const [loading, setLoading] = useState(true);
+const shortDate = (value: string | number) => new Date(value).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+
+export function TrendChart({ scanId, keyword, businessName, refreshKey }: TrendChartProps) {
+    const [data, setData] = useState<TrendPoint[] | null>(null);
+    const [failed, setFailed] = useState(false);
 
     useEffect(() => {
-        if (!keyword || !businessName) return;
+        const controller = new AbortController();
+        fetch(`/api/scans/history?keyword=${encodeURIComponent(keyword)}&businessName=${encodeURIComponent(businessName)}&scanId=${encodeURIComponent(scanId)}`, { signal: controller.signal })
+            .then(res => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+            .then(result => { setData(result.history ?? []); setFailed(false); })
+            .catch(() => { if (!controller.signal.aborted) setFailed(true); });
+        return () => controller.abort();
+    }, [scanId, keyword, businessName, refreshKey]);
 
-        fetch(`/api/scans/history?keyword=${encodeURIComponent(keyword)}&businessName=${encodeURIComponent(businessName)}`)
-            .then(res => res.json())
-            .then(result => {
-                if (result.history) {
-                    setData(result.history);
-                }
-            })
-            .catch(console.error)
-            .finally(() => setLoading(false));
-    }, [keyword, businessName]);
-
-    if (loading) {
+    if (!data) {
         return (
-            <Card className="p-6 flex items-center justify-center h-48">
-                <RefreshCw className="animate-spin text-gray-400" size={24} />
+            <Card className="flex items-center justify-center min-h-28">
+                {failed
+                    ? <p role="alert" className="text-sm text-gray-600">The ranking trend could not be loaded.</p>
+                    : <RefreshCw className="animate-spin text-gray-400" size={24} aria-label="Loading ranking trend" />}
             </Card>
         );
     }
 
-    if (data.length < 2) {
+    const known = data.filter((p): p is TrendPoint & { avgRank: number } => typeof p.avgRank === 'number');
+    if (known.length < 2) {
         return (
-            <Card className="p-6 bg-gray-50 border-dashed">
-                <div className="text-center text-gray-500">
-                    <TrendingUp className="mx-auto mb-2 opacity-40" size={32} />
-                    <p className="text-sm font-medium">Trend data will appear after multiple scans</p>
-                    <p className="text-xs text-gray-400 mt-1">Run recurring scans to track ranking changes over time</p>
-                </div>
+            <Card className="bg-gray-50 border-dashed">
+                <p className="flex items-center justify-center gap-2 text-sm text-gray-600 text-center">
+                    <TrendingUp className="shrink-0 text-gray-400" size={18} />
+                    The ranking trend appears once this keyword and business have two finished runs.
+                </p>
             </Card>
         );
     }
 
-    // Calculate trend direction
-    const firstAvg = data[0]?.avgRank || 0;
-    const lastAvg = data[data.length - 1]?.avgRank || 0;
-    const trendDiff = firstAvg - lastAvg;
-    const trendDirection = trendDiff > 0.5 ? 'up' : trendDiff < -0.5 ? 'down' : 'stable';
+    // A lower position number is better, so a positive difference is an improvement
+    const change = known[0].avgRank - known[known.length - 1].avgRank;
+    const direction = change > 0.5 ? 'up' : change < -0.5 ? 'down' : 'stable';
+    const trend = {
+        up: { icon: TrendingUp, text: `Improved by ${change.toFixed(1)}`, style: 'bg-green-50 text-green-800' },
+        down: { icon: TrendingDown, text: `Dropped by ${Math.abs(change).toFixed(1)}`, style: 'bg-red-50 text-red-800' },
+        stable: { icon: Minus, text: 'Stable', style: 'bg-gray-100 text-gray-700' },
+    }[direction];
+    const worst = Math.max(...known.map(p => p.avgRank));
 
     return (
-        <Card className="p-6 overflow-hidden">
-            <div className="flex items-center justify-between mb-6">
+        <Card noPadding className="p-4 sm:p-6 overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
                 <div>
-                    <h3 className="text-sm font-black text-gray-900 uppercase tracking-widest flex items-center gap-2">
+                    <h3 className="text-sm font-bold text-gray-900 flex items-center gap-2">
                         <TrendingUp size={16} className="text-blue-600" />
                         Ranking Trend
                     </h3>
-                    <p className="text-xs text-gray-400 mt-1">Historical performance for "{keyword}"</p>
+                    <p className="text-xs text-gray-600 mt-1">Average position of {businessName} for &quot;{keyword}&quot; where it was found, all scans</p>
                 </div>
-                <div className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold ${trendDirection === 'up' ? 'bg-emerald-50 text-emerald-600' :
-                        trendDirection === 'down' ? 'bg-red-50 text-red-600' :
-                            'bg-gray-100 text-gray-500'
-                    }`}>
-                    {trendDirection === 'up' && <TrendingUp size={14} />}
-                    {trendDirection === 'down' && <TrendingDown size={14} />}
-                    {trendDirection === 'stable' && <Minus size={14} />}
-                    {trendDirection === 'up' ? `+${Math.abs(trendDiff).toFixed(1)} Improved` :
-                        trendDirection === 'down' ? `-${Math.abs(trendDiff).toFixed(1)} Dropped` :
-                            'Stable'}
-                </div>
+                <span className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold ${trend.style}`}>
+                    <trend.icon size={14} /> {trend.text}
+                </span>
             </div>
 
             <div className="h-64">
                 <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={data} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
+                    <LineChart data={data} margin={{ top: 10, right: 48, left: -12, bottom: 0 }}>
                         <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" />
-                        <XAxis
-                            dataKey="date"
-                            tick={{ fontSize: 10, fill: '#9ca3af' }}
-                            tickFormatter={(val) => new Date(val).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
-                        />
+                        <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#4b5563' }} tickFormatter={shortDate} minTickGap={24} />
                         <YAxis
-                            domain={[1, 20]}
+                            domain={[1, Math.max(12, Math.ceil(worst))]}
+                            allowDecimals={false}
                             reversed
-                            tick={{ fontSize: 10, fill: '#9ca3af' }}
+                            tick={{ fontSize: 11, fill: '#4b5563' }}
                             tickFormatter={(val) => `#${val}`}
                         />
                         <Tooltip
-                            contentStyle={{
-                                backgroundColor: 'white',
-                                border: '1px solid #e5e7eb',
-                                borderRadius: '8px',
-                                boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.1)'
-                            }}
-                            formatter={(value: number) => [`#${value.toFixed(1)}`, 'Avg Rank']}
-                            labelFormatter={(label) => new Date(String(label)).toLocaleDateString('en-US', {
-                                weekday: 'short',
-                                month: 'short',
-                                day: 'numeric'
-                            })}
+                            contentStyle={{ backgroundColor: 'white', border: '1px solid #e5e7eb', borderRadius: '8px', fontSize: 12 }}
+                            formatter={(value) => [`#${Number(value).toFixed(1)}`, 'Average position']}
+                            labelFormatter={(label) => new Date(String(label)).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' })}
                         />
-                        <ReferenceLine y={3} stroke="#10b981" strokeDasharray="3 3" label={{ value: 'Top 3', position: 'right', fontSize: 10, fill: '#10b981' }} />
-                        <ReferenceLine y={10} stroke="#f59e0b" strokeDasharray="3 3" label={{ value: 'Top 10', position: 'right', fontSize: 10, fill: '#f59e0b' }} />
+                        <ReferenceLine y={3} stroke="#16a34a" strokeDasharray="3 3" label={{ value: 'Top 3', position: 'right', fontSize: 11, fill: '#15803d' }} />
+                        <ReferenceLine y={10} stroke="#d97706" strokeDasharray="3 3" label={{ value: 'Top 10', position: 'right', fontSize: 11, fill: '#b45309' }} />
                         <Line
-                            type="monotone"
+                            type="linear"
                             dataKey="avgRank"
-                            stroke="#3b82f6"
+                            stroke="#2563eb"
                             strokeWidth={2.5}
-                            dot={{ fill: '#3b82f6', strokeWidth: 2, r: 4 }}
-                            activeDot={{ r: 6, fill: '#1d4ed8' }}
+                            connectNulls={false}
+                            dot={{ fill: '#2563eb', r: 3 }}
+                            activeDot={{ r: 5, fill: '#1d4ed8' }}
                         />
                     </LineChart>
                 </ResponsiveContainer>
-            </div>
-
-            <div className="mt-4 flex justify-center gap-6 text-[10px] text-gray-400 font-medium uppercase tracking-wider">
-                <div className="flex items-center gap-1.5">
-                    <div className="w-3 h-0.5 bg-blue-500 rounded" />
-                    Average Position
-                </div>
-                <div className="flex items-center gap-1.5">
-                    <div className="w-3 h-0.5 bg-emerald-500 rounded opacity-50" style={{ borderStyle: 'dashed' }} />
-                    Target Zone
-                </div>
             </div>
         </Card>
     );

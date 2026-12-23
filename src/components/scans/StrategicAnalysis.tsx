@@ -5,99 +5,25 @@ import {
     Activity, Users, Gauge, Crown, MapPin, Star, BarChart3, Crosshair,
     ArrowUpRight, ArrowDownRight, Minus
 } from 'lucide-react';
-import type { CompetitorProfile, CategoryMetrics, ReviewMetrics } from '@/lib/analysis';
-import {
-    generateInsights,
-    type CompetitorData,
-    type InsightResult,
-    type TargetVsMarket
-} from '@/lib/insightEngine';
+import type { CompetitorProfile, ReviewMetrics } from '@/lib/analysis';
+import { generateInsights, MIN_POINTS_FOR_ADVICE, type TargetVsMarket } from '@/lib/insightEngine';
+import type { ReportPoint, ScanTarget } from './reportData';
 
 interface StrategicAnalysisProps {
     competitors: CompetitorProfile[];
-    categoryMetrics: CategoryMetrics;
     reviewMetrics: ReviewMetrics;
-    targetBusinessName?: string;
-    rawResults?: Array<{ topResults: string; lat: number; lng: number }>;
+    target: ScanTarget;
+    points: ReportPoint[];
 }
 
-export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics, targetBusinessName, rawResults }: StrategicAnalysisProps) {
-    const insights: InsightResult | null = useMemo(() => {
-        if (!competitors.length) return null;
+export function StrategicAnalysis({ competitors, reviewMetrics, target, points }: StrategicAnalysisProps) {
+    const { businessName, placeId } = target;
+    const insights = useMemo(
+        () => generateInsights([], points.length, null, points, { businessName, placeId }),
+        [points, businessName, placeId]
+    );
 
-        // Find the target business profile from the RAW results (not filtered competitors)
-        let targetProfile: CompetitorData | null = null;
-        if (targetBusinessName && rawResults) {
-            // Build target profile from raw data since it's excluded from competitors
-            const targetKey = targetBusinessName.toLowerCase();
-            let appearances = 0;
-            let rankSum = 0;
-            let bestRank = Infinity;
-            let worstRank = 0;
-            let rating: number | undefined;
-            let reviews: number | undefined;
-            let category: string | undefined;
-            let allCategories: string[] | undefined;
-            let profileCompleteness: number | undefined;
-            let isSAB: boolean | undefined;
-
-            rawResults.forEach(r => {
-                try {
-                    const businesses = JSON.parse(r.topResults);
-                    businesses.forEach((biz: any) => {
-                        if (biz.name.toLowerCase().includes(targetKey)) {
-                            appearances++;
-                            rankSum += biz.rank;
-                            bestRank = Math.min(bestRank, biz.rank);
-                            worstRank = Math.max(worstRank, biz.rank);
-                            if (biz.rating !== undefined) rating = biz.rating;
-                            if (biz.reviews !== undefined) reviews = biz.reviews;
-                            if (biz.category) category = biz.category;
-                            if (biz.allCategories) allCategories = biz.allCategories;
-                            if (biz.profileCompleteness !== undefined) profileCompleteness = biz.profileCompleteness;
-                            if (biz.isSAB !== undefined) isSAB = biz.isSAB;
-                        }
-                    });
-                } catch { /* skip */ }
-            });
-
-            if (appearances > 0) {
-                targetProfile = {
-                    name: targetBusinessName,
-                    rank: rankSum / appearances,
-                    rating,
-                    reviews,
-                    category,
-                    allCategories,
-                    profileCompleteness,
-                    isSAB,
-                    appearances,
-                    bestRank: bestRank === Infinity ? undefined : bestRank,
-                    worstRank: worstRank || undefined,
-                };
-            }
-        }
-
-        const competitorData: CompetitorData[] = competitors.map(c => ({
-            name: c.name,
-            rank: c.avgRank,
-            rating: c.rating,
-            reviews: c.reviews,
-            address: c.address,
-            category: c.category,
-            allCategories: c.allCategories,
-            profileCompleteness: c.profileCompleteness,
-            isSAB: c.isSAB,
-            yearsInBusiness: c.yearsInBusiness,
-            appearances: c.appearances,
-            bestRank: c.bestRank,
-            worstRank: c.worstRank,
-        }));
-
-        return generateInsights(competitorData, competitors.length, targetProfile, rawResults);
-    }, [competitors, targetBusinessName, rawResults]);
-
-    if (!competitors.length || !insights) {
+    if (!competitors.length) {
         return (
             <div className="p-8 text-center bg-gray-50 rounded-2xl border border-gray-200">
                 <Brain className="mx-auto text-gray-400 mb-2" size={32} />
@@ -108,8 +34,7 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
     }
 
     // Market stage analysis
-    const totalReviews = reviewMetrics.totalReviews;
-    const avgRating = competitors.reduce((sum, c) => sum + (c.rating || 0), 0) / competitors.length;
+    const { totalReviews, avgRating } = reviewMetrics;
     const hasDominantPlayer = competitors.some(c => (c.reviews || 0) > totalReviews * 0.4);
 
     let marketStage = {
@@ -118,7 +43,13 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
         color: "text-blue-600", bg: "bg-blue-50", border: "border-blue-200", icon: Trophy
     };
 
-    if (totalReviews < 100) {
+    if (!reviewMetrics.businessesWithReviewData) {
+        marketStage = {
+            title: "Unknown",
+            description: "Google showed no review counts in this run, so the maturity of the market cannot be judged.",
+            color: "text-gray-700", bg: "bg-gray-50", border: "border-gray-200", icon: Users
+        };
+    } else if (totalReviews < 100) {
         marketStage = {
             title: "Emerging Market",
             description: "Low competition volume. High opportunity for rapid dominance via review acquisition.",
@@ -130,7 +61,7 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
             description: "One dominant player holds >40% of social proof. Direct confrontation is costly.",
             color: "text-purple-600", bg: "bg-purple-50", border: "border-purple-200", icon: Target
         };
-    } else if (avgRating < 4.2) {
+    } else if (avgRating > 0 && avgRating < 4.2) {
         marketStage = {
             title: "Volatile Market",
             description: "Customer satisfaction is inconsistent. Quality service can easily capture market share.",
@@ -145,6 +76,7 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
         critical: { bg: 'bg-red-500', text: 'text-red-600', label: 'Critical Threat', hex: '#ef4444' }
     };
     const threatStyle = threatStyles[insights.threatLevel];
+    const benchmarks = insights.reviewBenchmarks;
 
     return (
         <div className="space-y-6 animate-in fade-in duration-500">
@@ -183,16 +115,14 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
                 <div className="bg-white rounded-2xl p-5 border border-gray-100 shadow-sm">
                     <div className="flex items-center gap-2 mb-3">
                         <Users size={18} className="text-indigo-500" />
-                        <span className="text-[10px] font-black uppercase tracking-widest text-gray-400">Market Saturation</span>
+                        <span className="text-[10px] font-black uppercase tracking-widest text-gray-400">Top 3 Concentration</span>
                     </div>
                     <div className="flex items-end justify-between">
                         <div>
                             <p className="text-2xl font-black text-gray-900">{insights.marketSaturation}%</p>
-                            <p className="text-xs text-gray-500 font-bold uppercase mt-1">
-                                {insights.marketSaturation > 70 ? 'Highly Saturated' : insights.marketSaturation > 40 ? 'Moderate' : 'Low Competition'}
-                            </p>
+<p className="text-xs text-gray-500 mt-1">of all top 3 spots belong to the three leading businesses</p>
                         </div>
-                        <div className="w-16 h-3 bg-gray-100 rounded-full overflow-hidden">
+                        <div className="w-16 h-3 shrink-0 bg-gray-100 rounded-full overflow-hidden">
                             <div
                                 className={`h-full rounded-full ${insights.marketSaturation > 70 ? 'bg-red-500' : insights.marketSaturation > 40 ? 'bg-amber-500' : 'bg-green-500'}`}
                                 style={{ width: `${insights.marketSaturation}%` }}
@@ -213,7 +143,7 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
 
             {/* Share of Voice */}
             {insights.shareOfVoice.length > 0 && (
-                <Card className="p-6 border-none ring-1 ring-gray-100">
+                <Card className="border-none ring-1 ring-gray-100">
                     <div className="flex items-center gap-2 mb-5">
                         <BarChart3 className="text-blue-600" size={20} />
                         <h3 className="font-black text-gray-900">Share of Voice (CTR-Weighted)</h3>
@@ -221,7 +151,7 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
                     </div>
                     <div className="space-y-2">
                         {insights.shareOfVoice.slice(0, 10).map((entry, i) => {
-                            const isTarget = targetBusinessName && entry.name.toLowerCase().includes(targetBusinessName.toLowerCase());
+                            const { isTarget } = entry;
                             return (
                                 <div key={entry.name} className={`flex items-center gap-3 p-2 rounded-lg ${isTarget ? 'bg-blue-50 ring-1 ring-blue-200' : 'hover:bg-gray-50'}`}>
                                     <span className={`w-6 h-6 rounded-lg flex items-center justify-center text-[10px] font-black ${i < 3 ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600'}`}>
@@ -256,50 +186,42 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
             {/* Review Benchmarks + Geographic Insights */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 {/* Review Benchmarks */}
-                <Card className="p-6 border-none ring-1 ring-gray-100">
+                <Card className="border-none ring-1 ring-gray-100">
                     <div className="flex items-center gap-2 mb-5">
                         <Star className="text-amber-500" size={20} />
                         <h3 className="font-black text-gray-900">Review Benchmarks</h3>
                     </div>
-                    <div className="space-y-4">
-                        <div className="p-4 bg-emerald-50 rounded-xl border border-emerald-100">
-                            <div className="text-[10px] text-emerald-600 font-black uppercase tracking-wider mb-1">To Rank in Top 3</div>
-                            <div className="flex items-center gap-4">
-                                <div>
-                                    <span className="text-2xl font-black text-emerald-700">{insights.reviewBenchmarks.top3AvgReviews}</span>
-                                    <span className="text-xs text-emerald-600 ml-1">reviews</span>
-                                </div>
-                                <div className="text-gray-300">|</div>
-                                <div>
-                                    <span className="text-2xl font-black text-emerald-700">{insights.reviewBenchmarks.top3AvgRating}</span>
-                                    <span className="text-xs text-emerald-600 ml-1">rating</span>
+                    {benchmarks.top3SampleSize > 0 ? (
+                        <div className="space-y-4">
+                            <div className="p-4 bg-emerald-50 rounded-xl border border-emerald-100">
+                                <div className="text-xs text-emerald-700 font-bold mb-1">Businesses in the top 3</div>
+                                <p className="text-emerald-800">
+                                    <span className="text-2xl font-black">{benchmarks.top3MedianReviews.toLocaleString()}</span> <span className="text-xs">reviews (median)</span>
+                                    {benchmarks.top3AvgRating > 0 && <><span className="ml-4 text-2xl font-black">{benchmarks.top3AvgRating}</span> <span className="text-xs">rating</span></>}
+                                </p>
+                                <div className="text-xs text-emerald-700 mt-1">
+                                    Lowest: {benchmarks.top3MinReviews.toLocaleString()} reviews. Known for {benchmarks.top3SampleSize} of {benchmarks.top3Businesses} businesses.
                                 </div>
                             </div>
-                            <div className="text-[10px] text-emerald-500 mt-1">Minimum: {insights.reviewBenchmarks.top3MinReviews} reviews</div>
-                        </div>
-                        <div className="p-4 bg-amber-50 rounded-xl border border-amber-100">
-                            <div className="text-[10px] text-amber-600 font-black uppercase tracking-wider mb-1">To Rank in Top 10</div>
-                            <div className="flex items-center gap-4">
-                                <div>
-                                    <span className="text-xl font-black text-amber-700">{insights.reviewBenchmarks.top10AvgReviews}</span>
-                                    <span className="text-xs text-amber-600 ml-1">reviews</span>
-                                </div>
-                                <div className="text-gray-300">|</div>
-                                <div>
-                                    <span className="text-xl font-black text-amber-700">{insights.reviewBenchmarks.top10AvgRating}</span>
-                                    <span className="text-xs text-amber-600 ml-1">rating</span>
-                                </div>
+                            <div className="p-4 bg-amber-50 rounded-xl border border-amber-100">
+                                <div className="text-xs text-amber-800 font-bold mb-1">Businesses in the top 10</div>
+                                <p className="text-amber-900">
+                                    <span className="text-xl font-black">{benchmarks.top10AvgReviews.toLocaleString()}</span> <span className="text-xs">reviews (average)</span>
+                                    {benchmarks.top10AvgRating > 0 && <><span className="ml-4 text-xl font-black">{benchmarks.top10AvgRating}</span> <span className="text-xs">rating</span></>}
+                                </p>
+                            </div>
+                            <div className="p-3 bg-gray-50 rounded-xl text-xs text-gray-600">
+                                <span className="font-bold">Market median:</span> {benchmarks.marketMedianReviews.toLocaleString()} reviews{benchmarks.marketMedianRating > 0 && `, ${benchmarks.marketMedianRating} rating`}
                             </div>
                         </div>
-                        <div className="p-3 bg-gray-50 rounded-xl text-xs text-gray-500">
-                            <span className="font-bold">Market median:</span> {insights.reviewBenchmarks.marketMedianReviews} reviews, {insights.reviewBenchmarks.marketMedianRating} rating
-                        </div>
-                    </div>
+                    ) : (
+                        <p className="text-sm text-gray-600">Google showed no review counts for the leading businesses in this run.</p>
+                    )}
                 </Card>
 
                 {/* Geographic Dominance */}
                 {insights.geographicInsights.length > 0 && (
-                    <Card className="p-6 border-none ring-1 ring-gray-100">
+                    <Card className="border-none ring-1 ring-gray-100">
                         <div className="flex items-center gap-2 mb-5">
                             <Crosshair className="text-purple-600" size={20} />
                             <h3 className="font-black text-gray-900">Geographic Dominance</h3>
@@ -326,7 +248,7 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
 
             {/* Ranking Consistency */}
             {insights.rankingConsistency.length > 0 && (
-                <Card className="p-6 border-none ring-1 ring-gray-100">
+                <Card className="border-none ring-1 ring-gray-100">
                     <div className="flex items-center gap-2 mb-5">
                         <Activity className="text-indigo-600" size={20} />
                         <h3 className="font-black text-gray-900">Ranking Consistency</h3>
@@ -345,7 +267,7 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
                             </thead>
                             <tbody className="divide-y divide-gray-50">
                                 {insights.rankingConsistency.slice(0, 10).map((entry) => {
-                                    const isTarget = targetBusinessName && entry.name.toLowerCase().includes(targetBusinessName.toLowerCase());
+                                    const { isTarget } = entry;
                                     const gradeColors: Record<string, string> = {
                                         A: 'bg-emerald-100 text-emerald-700',
                                         B: 'bg-blue-100 text-blue-700',
@@ -357,7 +279,7 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
                                         <tr key={entry.name} className={`hover:bg-gray-50 ${isTarget ? 'bg-blue-50/40' : ''}`}>
                                             <td className="py-3 pr-4">
                                                 <div className="flex items-center gap-2">
-                                                    <span className="font-bold text-gray-900 text-xs truncate max-w-[180px]">{entry.name}</span>
+                                                    <span className="font-bold text-gray-900 text-xs truncate max-w-[180px] md:max-w-none" title={entry.name}>{entry.name}</span>
                                                     {isTarget && <Badge variant="blue" className="text-[8px]">YOU</Badge>}
                                                 </div>
                                             </td>
@@ -383,7 +305,7 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 {/* Top Threats */}
-                <Card className="p-6 border-none ring-1 ring-gray-100">
+                <Card className="border-none ring-1 ring-gray-100">
                     <div className="flex items-center gap-2 mb-5">
                         <AlertTriangle className="text-red-500" size={20} />
                         <h3 className="font-black text-gray-900">Top Threats</h3>
@@ -391,12 +313,12 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
                     <div className="space-y-3">
                         {insights.topThreats.slice(0, 5).map((threat, i) => (
                             <div key={threat.name} className="p-3 bg-gray-50 rounded-xl hover:bg-gray-100 transition-colors">
-                                <div className="flex items-center justify-between mb-2">
-                                    <div className="flex items-center gap-2">
-                                        <span className={`w-6 h-6 rounded-lg flex items-center justify-center text-[10px] font-black ${i === 0 ? 'bg-red-500 text-white' : 'bg-gray-200 text-gray-600'}`}>
+                                <div className="flex items-center justify-between gap-2 mb-2">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                        <span className={`w-6 h-6 shrink-0 rounded-lg flex items-center justify-center text-[10px] font-black ${i === 0 ? 'bg-red-500 text-white' : 'bg-gray-200 text-gray-600'}`}>
                                             {i + 1}
                                         </span>
-                                        <span className="font-bold text-gray-900 text-sm truncate max-w-[150px]">{threat.name}</span>
+                                        <span className="font-bold text-gray-900 text-sm truncate" title={threat.name}>{threat.name}</span>
                                     </div>
                                     <span className={`text-xs font-black px-2 py-0.5 rounded ${threat.threatScore >= 60 ? 'bg-red-100 text-red-700' : threat.threatScore >= 40 ? 'bg-amber-100 text-amber-700' : 'bg-green-100 text-green-700'}`}>
                                         {threat.threatScore}
@@ -416,7 +338,7 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
                 </Card>
 
                 {/* Actionable Recommendations */}
-                <Card className="p-6 border-none ring-1 ring-gray-100">
+                <Card className="border-none ring-1 ring-gray-100">
                     <div className="flex items-center gap-2 mb-5">
                         <Brain className="text-emerald-600" size={20} />
                         <h3 className="font-black text-gray-900">Recommendations</h3>
@@ -439,8 +361,11 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
                         ) : (
                             <div className="text-center py-8 text-gray-400">
                                 <Zap size={32} className="mx-auto mb-2 opacity-30" />
-                                <p className="text-sm font-bold">All optimized!</p>
-                                <p className="text-xs">No urgent recommendations at this time.</p>
+                                <p className="text-sm text-gray-600">
+                                    {insights.capturedPoints < MIN_POINTS_FOR_ADVICE
+                                        ? `Advice needs at least ${MIN_POINTS_FOR_ADVICE} captured pins; this run has ${insights.capturedPoints}.`
+                                        : 'Nothing in this run calls for a specific action.'}
+                                </p>
                             </div>
                         )}
                     </div>
@@ -449,7 +374,7 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
 
             {/* Opportunities */}
             {insights.opportunities.length > 0 && (
-                <Card className="p-6 border-none ring-1 ring-gray-100">
+                <Card className="border-none ring-1 ring-gray-100">
                     <div className="flex items-center gap-2 mb-5">
                         <TrendingUp className="text-blue-600" size={20} />
                         <h3 className="font-black text-gray-900">Market Opportunities</h3>
@@ -473,7 +398,7 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
 
             {/* Category Dominance */}
             {insights.categoryDominance.length > 0 && (
-                <Card className="p-6 border-none ring-1 ring-gray-100">
+                <Card className="border-none ring-1 ring-gray-100">
                     <div className="flex items-center gap-2 mb-5">
                         <Crown className="text-purple-600" size={20} />
                         <h3 className="font-black text-gray-900">Category Dominance</h3>
@@ -494,9 +419,9 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
                                     <tr key={cat.category} className="hover:bg-gray-50">
                                         <td className="py-3 pr-4 font-bold text-gray-900">{cat.category}</td>
                                         <td className="py-3 pr-4 text-gray-600">{cat.competitorCount}</td>
-                                        <td className="py-3 pr-4"><span className="text-amber-600 font-bold">{cat.avgRating}</span></td>
+                                        <td className="py-3 pr-4"><span className="text-amber-700 font-bold">{cat.avgRating > 0 ? cat.avgRating : '-'}</span></td>
                                         <td className="py-3 pr-4 text-gray-600">{cat.avgReviews}</td>
-                                        <td className="py-3 text-gray-700 truncate max-w-[120px]">{cat.dominantPlayer}</td>
+                                        <td className="py-3 text-gray-700 truncate max-w-[120px] md:max-w-none" title={cat.dominantPlayer}>{cat.dominantPlayer}</td>
                                     </tr>
                                 ))}
                             </tbody>
@@ -508,76 +433,69 @@ export function StrategicAnalysis({ competitors, categoryMetrics, reviewMetrics,
     );
 }
 
-function TargetVsMarketCard({ data }: { data: TargetVsMarket }) {
-    const CompareRow = ({ label, yours, market, unit, inverse }: { label: string; yours: number | null; market: number; unit?: string; inverse?: boolean }) => {
-        if (yours === null) return null;
-        const diff = yours - market;
-        const better = inverse ? diff < 0 : diff > 0;
-        const neutral = Math.abs(diff) < 0.1;
-        return (
-            <div className="flex items-center justify-between py-2">
-                <span className="text-xs text-gray-500 font-medium">{label}</span>
-                <div className="flex items-center gap-4">
-                    <span className="text-xs font-black text-gray-900 w-16 text-right">{typeof yours === 'number' && yours % 1 !== 0 ? yours.toFixed(1) : yours}{unit}</span>
-                    <span className="text-[10px] text-gray-400 w-12 text-center">vs</span>
-                    <span className="text-xs text-gray-500 w-16 text-right">{typeof market === 'number' && market % 1 !== 0 ? market.toFixed(1) : market}{unit}</span>
-                    <div className="w-5">
-                        {neutral ? (
-                            <Minus size={14} className="text-gray-400" />
-                        ) : better ? (
-                            <ArrowUpRight size={14} className="text-emerald-500" />
-                        ) : (
-                            <ArrowDownRight size={14} className="text-red-500" />
-                        )}
-                    </div>
-                </div>
-            </div>
-        );
-    };
+const formatValue = (value: number) => (Number.isInteger(value) ? value.toLocaleString() : value.toFixed(1));
 
+function CompareRow({ label, yours, market, prefix = '', unit = '', lowerIsBetter = false }: {
+    label: string; yours: number | null; market: number; prefix?: string; unit?: string; lowerIsBetter?: boolean;
+}) {
+    if (yours === null) return null;
+    const diff = lowerIsBetter ? market - yours : yours - market;
     return (
-        <Card className="p-6 bg-gradient-to-br from-blue-600 to-indigo-700 text-white border-none">
+        <tr>
+            <th scope="row" className="py-2 text-left text-xs text-gray-600 font-medium">{label}</th>
+            <td className="py-2 text-right text-xs font-black text-gray-900">{prefix}{formatValue(yours)}{unit}</td>
+            <td className="py-2 text-right text-xs text-gray-600">{prefix}{formatValue(market)}{unit}</td>
+            <td className="py-2 pl-3 w-8">
+                {Math.abs(diff) < 0.1 ? <Minus size={14} className="text-gray-400" aria-label="Same as market" />
+                    : diff > 0 ? <ArrowUpRight size={14} className="text-emerald-600" aria-label="Better than market" />
+                        : <ArrowDownRight size={14} className="text-red-600" aria-label="Worse than market" />}
+            </td>
+        </tr>
+    );
+}
+
+function TargetVsMarketCard({ data }: { data: TargetVsMarket }) {
+    const percentiles = [
+        { title: 'Rank', value: data.rankPercentile, text: 'of competitors rank worse over the whole grid' },
+        { title: 'Reviews', value: data.reviewPercentile, text: 'of competitors have fewer reviews' },
+        { title: 'Rating', value: data.ratingPercentile, text: 'of competitors are rated lower' },
+    ];
+    return (
+        <Card noPadding className="p-4 sm:p-6 bg-gradient-to-br from-blue-600 to-indigo-700 text-white border-none">
             <div className="flex items-center gap-2 mb-4">
-                <Target size={20} className="text-blue-200" />
-                <h3 className="font-black text-lg">{data.targetName}</h3>
-                <span className="text-[10px] text-blue-200 font-bold uppercase tracking-widest ml-2">vs Market</span>
+                <Target size={20} className="text-blue-200 shrink-0" />
+                <h3 className="font-black text-lg min-w-0 break-words">{data.targetName} <span className="text-xs text-blue-100 font-medium">compared with the market</span></h3>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
-                <div className="bg-white/10 rounded-xl p-4">
-                    <div className="text-[10px] text-blue-200 uppercase font-bold tracking-wider mb-1">Rank Percentile</div>
-                    <div className="text-3xl font-black">{data.rankPercentile}%</div>
-                    <div className="text-xs text-blue-200 mt-0.5">Better than {data.rankPercentile}% of competitors</div>
-                </div>
-                <div className="bg-white/10 rounded-xl p-4">
-                    <div className="text-[10px] text-blue-200 uppercase font-bold tracking-wider mb-1">Review Percentile</div>
-                    <div className="text-3xl font-black">{data.reviewPercentile}%</div>
-                    <div className="text-xs text-blue-200 mt-0.5">More reviews than {data.reviewPercentile}% of market</div>
-                </div>
-                <div className="bg-white/10 rounded-xl p-4">
-                    <div className="text-[10px] text-blue-200 uppercase font-bold tracking-wider mb-1">Rating Percentile</div>
-                    <div className="text-3xl font-black">{data.ratingPercentile}%</div>
-                    <div className="text-xs text-blue-200 mt-0.5">Higher rated than {data.ratingPercentile}% of market</div>
-                </div>
+                {percentiles.map(({ title, value, text }) => (
+                    <div key={title} className="bg-white/10 rounded-xl p-4">
+                        <div className="text-xs text-blue-100 font-bold mb-1">{title}</div>
+                        <div className="text-3xl font-black">{value === null ? 'Unknown' : `${value}%`}</div>
+                        <div className="text-xs text-blue-100 mt-0.5">{value === null ? 'Not shown by Google in this run' : text}</div>
+                    </div>
+                ))}
             </div>
 
-            <div className="bg-white rounded-xl p-4 text-gray-900">
-                <div className="flex items-center justify-between mb-2">
-                    <span className="text-[10px] font-black uppercase tracking-widest text-gray-400">Metric</span>
-                    <div className="flex items-center gap-4">
-                        <span className="text-[10px] font-black uppercase tracking-widest text-blue-600 w-16 text-right">You</span>
-                        <span className="text-[10px] font-black uppercase tracking-widest text-gray-400 w-12 text-center"></span>
-                        <span className="text-[10px] font-black uppercase tracking-widest text-gray-400 w-16 text-right">Market</span>
-                        <div className="w-5"></div>
-                    </div>
-                </div>
-                <div className="divide-y divide-gray-100">
-                    <CompareRow label="Avg Rank" yours={data.yourRank} market={data.marketAvgRank} unit="#" inverse />
-                    <CompareRow label="Rating" yours={data.yourRating} market={data.marketAvgRating} />
-                    <CompareRow label="Reviews" yours={data.yourReviews} market={data.marketAvgReviews} />
-                    <CompareRow label="Grid Presence" yours={data.yourAppearances} market={data.marketAvgAppearances} unit=" pts" />
-                    <CompareRow label="Profile Score" yours={data.yourProfileCompleteness} market={data.marketAvgProfileCompleteness} unit="%" />
-                </div>
+            <div className="bg-white rounded-xl p-4 text-gray-900 overflow-x-auto">
+                <table className="w-full">
+                    <thead>
+                        <tr className="text-xs text-gray-600">
+                            <th scope="col" className="pb-2 text-left font-bold">Metric</th>
+                            <th scope="col" className="pb-2 text-right font-bold text-blue-700">You</th>
+                            <th scope="col" className="pb-2 text-right font-bold">Market</th>
+                            <th><span className="sr-only">Comparison</span></th>
+                        </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                        <CompareRow label="Average rank where found" yours={data.yourRank} market={data.marketAvgRank} prefix="#" lowerIsBetter />
+                        <CompareRow label="Average rank, whole grid" yours={data.yourAtgr} market={data.marketAvgAtgr} prefix="#" lowerIsBetter />
+                        <CompareRow label="Pins where it appears" yours={data.yourAppearances} market={data.marketAvgAppearances} />
+                        <CompareRow label="Rating" yours={data.yourRating} market={data.marketAvgRating} />
+                        <CompareRow label="Reviews" yours={data.yourReviews} market={data.marketAvgReviews} />
+                        <CompareRow label="Profile score" yours={data.yourProfileCompleteness} market={data.marketAvgProfileCompleteness} unit="%" />
+                    </tbody>
+                </table>
             </div>
         </Card>
     );

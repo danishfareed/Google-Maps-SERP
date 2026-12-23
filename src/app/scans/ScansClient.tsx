@@ -1,278 +1,226 @@
 'use client';
 
-import { useState, useMemo, useEffect, useCallback } from 'react';
+import { useState, useMemo, useCallback } from 'react';
 import Link from 'next/link';
-import { exportAllScansToXLSX } from '@/lib/export';
-import { Search, ChevronRight, Filter, Download, Plus, Calendar, MapPin, Grid, BarChart3, MoreVertical, Trash2, RefreshCw } from 'lucide-react';
-import { Button, Badge, Card, Input, Select } from '@/components/ui';
 import { useRouter } from 'next/navigation';
+import { Search, Download, Plus, MapPin, Grid, CalendarClock, CopyPlus, Trash2, RefreshCw } from 'lucide-react';
+import { Button, Card, Input, Select } from '@/components/ui';
+import { Notice, type NoticeContent } from '@/components/scans/Notice';
+import { StatusBadge } from '@/components/scans/StatusBadge';
+import { gridLabel, hasTarget, isActive } from '@/components/scans/reportData';
+import { matchesSearch, toListItem, type ScanListItem } from '@/components/scans/scanList';
+import { usePolling } from '@/components/scans/usePolling';
 
-interface Scan {
-    id: string;
-    keyword: string;
-    status: string;
-    gridSize: number;
-    radius: number;
-    frequency: string;
-    createdAt: string | Date;
-    centerLat: number;
-    centerLng: number;
-}
+const SORTS: Record<string, (a: ScanListItem, b: ScanListItem) => number> = {
+    newest: (a, b) => b.createdAt.localeCompare(a.createdAt),
+    oldest: (a, b) => a.createdAt.localeCompare(b.createdAt),
+    keyword: (a, b) => a.keyword.localeCompare(b.keyword),
+};
 
-export default function ScansPage({ initialScans }: { initialScans: Scan[] }) {
+export default function ScansClient({ initialScans }: { initialScans: ScanListItem[] }) {
     const router = useRouter();
-    const [scans, setScans] = useState<Scan[]>(initialScans);
+    const [scans, setScans] = useState(initialScans);
     const [searchQuery, setSearchQuery] = useState('');
     const [statusFilter, setStatusFilter] = useState('all');
     const [sortBy, setSortBy] = useState('newest');
-    const [isDeleting, setIsDeleting] = useState<string | null>(null);
-
-    // Auto-refresh: poll every 5 seconds when any scan is RUNNING or PENDING
-    const hasActiveScans = useMemo(() =>
-        scans.some(s => s.status === 'RUNNING' || s.status === 'PENDING'),
-        [scans]
-    );
+    /** The scan and action being worked on. */
+    const [busy, setBusy] = useState<string | null>(null);
+    const [exporting, setExporting] = useState<string | null>(null);
+    const [notice, setNotice] = useState<NoticeContent | null>(null);
 
     const fetchScans = useCallback(async () => {
         try {
             const res = await fetch('/api/scans');
             const data = await res.json();
-            if (data.scans) setScans(data.scans);
-        } catch { /* ignore */ }
+            if (res.ok && Array.isArray(data.scans)) setScans(data.scans.map(toListItem));
+        } catch { /* the next poll tries again */ }
     }, []);
+    usePolling(fetchScans, 5000, scans.some(s => isActive(s.status)));
 
-    useEffect(() => {
-        if (!hasActiveScans) return;
-        const interval = setInterval(fetchScans, 5000);
-        return () => clearInterval(interval);
-    }, [hasActiveScans, fetchScans]);
-
-    const handleDelete = async (id: string, e: React.MouseEvent) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!confirm('Are you sure you want to delete this report?')) return;
-        setIsDeleting(id);
+    const act = async (id: string, action: 'delete' | 'rerun', request: () => Promise<Response>, onDone: () => void) => {
+        setBusy(`${action}-${id}`);
+        setNotice(null);
+        const failure = action === 'delete' ? 'The report was not deleted.' : 'The scan was not started.';
         try {
-            const res = await fetch(`/api/scans/${id}`, { method: 'DELETE' });
-            if (res.ok) {
-                setScans(prev => prev.filter(s => s.id !== id));
-            }
-        } catch (err) {
-            console.error('Delete failed:', err);
+            const res = await request();
+            const data = await res.json().catch(() => ({}));
+            if (res.ok) onDone();
+            else setNotice({ tone: 'error', text: `${failure} ${data.error || ''}`.trim() });
+        } catch {
+            setNotice({ tone: 'error', text: `${failure} The app did not answer.` });
         } finally {
-            setIsDeleting(null);
+            setBusy(null);
         }
     };
 
-    const handleRerun = async (id: string, e: React.MouseEvent) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!confirm('Clear all results and rerun this scan?')) return;
+    const handleDelete = (scan: ScanListItem) => {
+        if (!confirm(`Delete the report "${scan.keyword}" with all its runs? This cannot be undone.`)) return;
+        act(scan.id, 'delete',
+            () => fetch(`/api/scans/${scan.id}`, { method: 'DELETE' }),
+            () => setScans(prev => prev.filter(s => s.id !== scan.id)));
+    };
+
+    const handleRerun = (scan: ScanListItem) => {
+        if (!confirm(`Start a new run of "${scan.keyword}"? Earlier runs stay in its timeline.`)) return;
+        act(scan.id, 'rerun',
+            () => fetch(`/api/scans/${scan.id}/rerun`, { method: 'POST' }),
+            () => router.push(`/scans/${scan.id}`));
+    };
+
+    const filteredScans = useMemo(() => scans
+        .filter(s => (statusFilter === 'all' || s.status === statusFilter)
+            && matchesSearch(searchQuery, [s.keyword, s.businessName, s.status, gridLabel(s)]))
+        .sort(SORTS[sortBy]), [scans, searchQuery, statusFilter, sortBy]);
+
+    const handleExport = async () => {
+        setNotice(null);
+        setExporting('Preparing...');
         try {
-            const res = await fetch(`/api/scans/${id}/rerun`, { method: 'POST' });
-            const data = await res.json();
-            if (res.ok) {
-                router.push(`/scans/${id}`);
-            } else {
-                alert(`Rerun Failed: ${data.details || data.error || 'Unknown error'}`);
-            }
-        } catch (err: any) {
-            console.error('Rerun failed:', err);
-            alert(`Rerun Failed: ${err.message}`);
+            const { exportAllScansToXLSX } = await import('@/lib/export');
+            await exportAllScansToXLSX(filteredScans, (done, total) => setExporting(`${done} of ${total}`));
+        } catch {
+            setNotice({ tone: 'error', text: 'The Excel file was not created.' });
+        } finally {
+            setExporting(null);
         }
     };
-
-    const filteredScans = useMemo(() => {
-        return scans
-            .filter(scan => {
-                const matchesSearch = scan.keyword.toLowerCase().includes(searchQuery.toLowerCase());
-                const matchesStatus = statusFilter === 'all' || scan.status.toLowerCase() === statusFilter.toLowerCase();
-                return matchesSearch && matchesStatus;
-            })
-            .sort((a, b) => {
-                if (sortBy === 'newest') return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-                if (sortBy === 'oldest') return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
-                if (sortBy === 'keyword') return a.keyword.localeCompare(b.keyword);
-                return 0;
-            });
-    }, [scans, searchQuery, statusFilter, sortBy]);
 
     return (
-        <div className="max-w-7xl mx-auto space-y-8 animate-in fade-in duration-500">
-            {/* Page Header */}
-            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-6">
+        <div className="max-w-7xl mx-auto space-y-6">
+            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
                 <div>
                     <div className="flex items-center gap-3 mb-2">
-                        <div className="w-10 h-10 rounded-xl bg-blue-600 flex items-center justify-center text-white shadow-lg shadow-blue-500/20">
+                        <div className="w-10 h-10 shrink-0 rounded-xl bg-blue-600 flex items-center justify-center text-white shadow-lg shadow-blue-500/20">
                             <MapPin size={20} />
                         </div>
                         <h1 className="text-2xl font-black text-gray-900 uppercase tracking-tight">Rank Tracker</h1>
                     </div>
-                    <p className="text-xs text-gray-500 font-bold ml-1 uppercase tracking-widest opacity-70">Spatial Intelligence Grid Network</p>
+                    <p className="text-sm text-gray-600">Every grid scan, with its latest status.</p>
                 </div>
-                <div className="flex gap-3">
-                    <Button
-                        variant="outline"
-                        onClick={() => exportAllScansToXLSX(filteredScans)}
-                        className="h-11 px-5 border-gray-200 hover:bg-gray-50 hover:text-blue-600 transition-all font-bold"
-                    >
-                        <Download className="mr-2 w-4 h-4" /> Export All
+                <div className="flex flex-wrap gap-3">
+                    <Button variant="outline" onClick={handleExport} isLoading={exporting !== null} disabled={filteredScans.length === 0} title="Excel file with the latest run of every scan in the list">
+                        {exporting ?? <><Download size={16} /> Export {filteredScans.length === scans.length ? 'All' : `${filteredScans.length} Shown`}</>}
                     </Button>
-                    <Link href="/scans/new">
-                        <Button className="h-11 px-6 bg-blue-600 hover:bg-blue-700 shadow-lg shadow-blue-500/20 font-black uppercase text-xs tracking-widest">
-                            <Plus className="mr-2 w-4 h-4" /> New Ranking Report
-                        </Button>
-                    </Link>
+                    <Button asChild>
+                        <Link href="/scans/new"><Plus size={16} /> New Ranking Report</Link>
+                    </Button>
                 </div>
             </div>
 
-            {/* Filters & Search - Re-designed for Premium Feel */}
-            <Card className="p-1.5 flex flex-col lg:flex-row gap-2 border-none shadow-xl ring-1 ring-gray-200 bg-white/80 backdrop-blur-md">
-                <div className="flex-1 relative group">
-                    <div className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400 group-focus-within:text-blue-500 transition-colors">
-                        <Search size={18} />
-                    </div>
-                    <input
-                        type="text"
-                        placeholder="Search keywords, points, or status..."
-                        className="w-full h-12 pl-12 pr-4 bg-gray-50/50 rounded-xl border-none outline-none focus:ring-2 focus:ring-blue-500/10 focus:bg-white transition-all font-medium text-gray-900 text-sm placeholder:text-gray-400"
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                    />
-                </div>
+            {notice && <Notice tone={notice.tone} onDismiss={() => setNotice(null)}>{notice.text}</Notice>}
 
-                <div className="flex flex-wrap md:flex-nowrap gap-2">
-                    <div className="w-full md:w-44">
-                        <select
-                            className="w-full h-12 px-4 bg-gray-50/50 rounded-xl border-none outline-none focus:ring-2 focus:ring-blue-500/10 focus:bg-white transition-all font-bold text-gray-700 text-xs uppercase tracking-wider cursor-pointer appearance-none"
-                            value={statusFilter}
-                            onChange={(e) => setStatusFilter(e.target.value)}
-                            style={{ backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%2394a3b8' stroke-width='2'%3E%3Cpath stroke-linecap='round' stroke-linejoin='round' d='M19 9l-7 7-7-7'/%3E%3C/svg%3E")`, backgroundRepeat: 'no-repeat', backgroundPosition: 'right 1rem center', backgroundSize: '1rem' }}
-                        >
-                            <option value="all">All Statuses</option>
-                            <option value="running">Running</option>
-                            <option value="completed">Completed</option>
-                            <option value="stopped">Stopped</option>
-                            <option value="pending">Pending</option>
-                            <option value="failed">Failed</option>
-                        </select>
+            {scans.length === 0 ? (
+                <Card>
+                    <div className="py-16 flex flex-col items-center text-center">
+                        <MapPin size={36} className="text-gray-300 mb-4" />
+                        <h2 className="text-lg font-bold text-gray-900">No scans yet</h2>
+                        <p className="mt-1 mb-6 text-sm text-gray-600 max-w-sm">A scan searches Google Maps from a grid of pins and shows who ranks at each of them.</p>
+                        <Button asChild><Link href="/scans/new"><Plus size={16} /> New Ranking Report</Link></Button>
+                    </div>
+                </Card>
+            ) : (
+                <>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                        <div className="flex-1 min-w-0">
+                            <Input
+                                icon={<Search size={16} />}
+                                placeholder="Search keyword, business or status"
+                                aria-label="Search scans"
+                                value={searchQuery}
+                                onChange={(e) => setSearchQuery(e.target.value)}
+                            />
+                        </div>
+                        <div className="sm:w-44">
+                            <Select aria-label="Filter by status" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+                                <option value="all">All statuses</option>
+                                <option value="RUNNING">Running</option>
+                                <option value="PENDING">Waiting</option>
+                                <option value="COMPLETED">Completed</option>
+                                <option value="STOPPED">Stopped</option>
+                                <option value="FAILED">Failed</option>
+                            </Select>
+                        </div>
+                        <div className="sm:w-44">
+                            <Select aria-label="Sort scans" value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
+                                <option value="newest">Newest first</option>
+                                <option value="oldest">Oldest first</option>
+                                <option value="keyword">Keyword A to Z</option>
+                            </Select>
+                        </div>
                     </div>
 
-                    <div className="w-full md:w-44">
-                        <select
-                            className="w-full h-12 px-4 bg-gray-50/50 rounded-xl border-none outline-none focus:ring-2 focus:ring-blue-500/10 focus:bg-white transition-all font-bold text-gray-700 text-xs uppercase tracking-wider cursor-pointer appearance-none"
-                            value={sortBy}
-                            onChange={(e) => setSortBy(e.target.value)}
-                            style={{ backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%2394a3b8' stroke-width='2'%3E%3Cpath stroke-linecap='round' stroke-linejoin='round' d='M19 9l-7 7-7-7'/%3E%3C/svg%3E")`, backgroundRepeat: 'no-repeat', backgroundPosition: 'right 1rem center', backgroundSize: '1rem' }}
-                        >
-                            <option value="newest">Newest First</option>
-                            <option value="oldest">Oldest First</option>
-                            <option value="keyword">Alphabetical</option>
-                        </select>
-                    </div>
-                </div>
-            </Card>
-
-            {/* Data Table View */}
-            <Card noPadding className="overflow-hidden border-none shadow-xl ring-1 ring-gray-200">
-                <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse">
-                        <thead>
-                            <tr className="bg-gray-50/50 border-b border-gray-100">
-                                <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Status</th>
-                                <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Keyword / Target</th>
-                                <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Configuration</th>
-                                <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Location Info</th>
-                                <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest text-right">Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody className="divide-y divide-gray-50">
-                            {filteredScans.length === 0 ? (
+                    <Card noPadding className="overflow-hidden">
+                        <table className="w-full text-left text-sm">
+                            <thead className="bg-gray-50 border-b border-gray-200 text-xs text-gray-600">
                                 <tr>
-                                    <td colSpan={5} className="py-32 text-center">
-                                        <div className="flex flex-col items-center justify-center">
-                                            <div className="w-16 h-16 bg-gray-50 rounded-full flex items-center justify-center mb-4 ring-1 ring-gray-100">
-                                                <Search size={24} className="text-gray-300" />
-                                            </div>
-                                            <h3 className="text-sm font-black text-gray-900 uppercase tracking-tight">No Reports Found</h3>
-                                            <p className="text-gray-400 mt-1 text-xs font-medium">Try adjusting your search query.</p>
-                                        </div>
-                                    </td>
+                                    <th scope="col" className="px-4 sm:px-6 py-3 font-bold">Scan</th>
+                                    <th scope="col" className="hidden md:table-cell px-4 py-3 font-bold">Grid</th>
+                                    <th scope="col" className="hidden lg:table-cell px-4 py-3 font-bold">Center</th>
+                                    <th scope="col" className="hidden sm:table-cell px-4 py-3 font-bold">Status</th>
+                                    <th scope="col" className="px-4 sm:px-6 py-3 font-bold text-right">Actions</th>
                                 </tr>
-                            ) : (
-                                filteredScans.map((scan) => (
-                                    <tr key={scan.id} className="group hover:bg-blue-50/30 transition-colors">
-                                        <td className="px-6 py-4">
-                                            <Badge variant={
-                                                scan.status === 'COMPLETED' ? 'success' :
-                                                    scan.status === 'RUNNING' ? 'blue' :
-                                                        'default'
-                                            } className="font-black text-[9px] uppercase tracking-widest px-2 py-0.5">
-                                                {scan.status}
-                                            </Badge>
-                                        </td>
-                                        <td className="px-6 py-4">
-                                            <Link href={`/scans/${scan.id}`} className="block group/link">
-                                                <div className="font-bold text-gray-900 group-hover/link:text-blue-600 transition-colors line-clamp-1">
-                                                    {scan.keyword}
-                                                </div>
-                                                <div className="text-[10px] text-gray-400 font-medium mt-0.5">
-                                                    Created {new Date(scan.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
-                                                </div>
+                            </thead>
+                            <tbody className="divide-y divide-gray-100">
+                                {filteredScans.map((scan) => (
+                                    <tr key={scan.id} className="hover:bg-blue-50/30 transition-colors">
+                                        <td className="px-4 sm:px-6 py-3.5 max-w-0 w-full md:w-auto md:max-w-xs">
+                                            <Link href={`/scans/${scan.id}`} className="block rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+                                                <span className="block font-bold text-gray-900 hover:text-blue-700 break-words">{scan.keyword}</span>
+                                                <span className={`block text-xs break-words ${hasTarget(scan) ? 'text-blue-700' : 'text-gray-600'}`}>{scan.businessName || (hasTarget(scan) ? 'Tracked by ID' : 'No target set')}</span>
                                             </Link>
+                                            <span className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-600">
+                                                <span suppressHydrationWarning>{new Date(scan.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}</span>
+                                                {scan.frequency !== 'ONCE' && <span className="flex items-center gap-1"><CalendarClock size={12} /> {scan.frequency === 'DAILY' ? 'Daily' : 'Weekly'}</span>}
+                                                <span className="sm:hidden"><StatusBadge status={scan.status} /></span>
+                                            </span>
                                         </td>
-                                        <td className="px-6 py-4">
-                                            <div className="flex items-center gap-3">
-                                                <div className="flex items-center text-[11px] text-gray-700 font-bold bg-gray-100 px-2 py-1 rounded-md">
-                                                    <Grid size={11} className="mr-1.5 opacity-50" />
-                                                    {scan.gridSize}x{scan.gridSize}
-                                                </div>
-                                                <div className="flex items-center text-[11px] text-gray-700 font-bold bg-gray-100 px-2 py-1 rounded-md">
-                                                    <BarChart3 size={11} className="mr-1.5 opacity-50" />
-                                                    {scan.radius}km
-                                                </div>
-                                            </div>
+                                        <td className="hidden md:table-cell px-4 py-3.5 text-gray-700 whitespace-nowrap">
+                                            <span className="flex items-center gap-1.5"><Grid size={13} className="text-gray-400" /> {gridLabel(scan)}</span>
+                                            <span className="block text-xs text-gray-600">{scan.pinCount} {scan.pinCount === 1 ? 'pin' : 'pins'}, {scan.radius} km</span>
                                         </td>
-                                        <td className="px-6 py-4">
-                                            <div className="flex items-center text-xs text-gray-500 font-medium">
-                                                <MapPin size={12} className="mr-2 text-blue-500 shrink-0" />
-                                                <span className="truncate max-w-[150px]">{scan.centerLat.toFixed(4)}, {scan.centerLng.toFixed(4)}</span>
-                                            </div>
-                                        </td>
-                                        <td className="px-6 py-4 text-right">
-                                            <div className="flex justify-end gap-2">
-                                                <Link href={`/scans/${scan.id}`}>
-                                                    <Button variant="ghost" size="sm" className="h-8 px-3 text-[10px] font-black uppercase tracking-widest hover:bg-blue-50 hover:text-blue-600">
-                                                        View Results
-                                                    </Button>
-                                                </Link>
-                                                <Button
-                                                    variant="ghost"
-                                                    size="icon"
-                                                    onClick={(e) => handleRerun(scan.id, e)}
-                                                    className="h-8 w-8 text-emerald-500 hover:text-emerald-600 hover:bg-emerald-50"
-                                                >
-                                                    <RefreshCw size={14} />
+                                        <td className="hidden lg:table-cell px-4 py-3.5 text-xs font-mono text-gray-600 whitespace-nowrap">{scan.centerLat.toFixed(4)}, {scan.centerLng.toFixed(4)}</td>
+                                        <td className="hidden sm:table-cell px-4 py-3.5"><StatusBadge status={scan.status} /></td>
+                                        <td className="px-2 sm:px-6 py-3.5">
+                                            <div className="flex flex-wrap justify-end gap-1">
+                                                <Button asChild variant="ghost" size="sm" className="hidden xl:inline-flex text-blue-700">
+                                                    <Link href={`/scans/${scan.id}`}>View Results</Link>
                                                 </Button>
                                                 <Button
-                                                    variant="ghost"
-                                                    size="icon"
-                                                    onClick={(e) => handleDelete(scan.id, e)}
-                                                    isLoading={isDeleting === scan.id}
-                                                    className="h-8 w-8 text-gray-400 hover:text-red-600 hover:bg-red-50"
+                                                    variant="ghost" size="icon" className="h-9 w-9 text-emerald-700"
+                                                    aria-label={`Rerun ${scan.keyword}`} title="Rerun"
+                                                    disabled={isActive(scan.status) || busy !== null}
+                                                    isLoading={busy === `rerun-${scan.id}`}
+                                                    onClick={() => handleRerun(scan)}
                                                 >
-                                                    <Trash2 size={14} />
+                                                    {busy !== `rerun-${scan.id}` && <RefreshCw size={15} />}
+                                                </Button>
+                                                <Button asChild variant="ghost" size="icon" className="hidden sm:inline-flex h-9 w-9">
+                                                    <Link href={`/scans/new?from=${encodeURIComponent(scan.id)}`} aria-label={`Duplicate ${scan.keyword}`} title="Duplicate"><CopyPlus size={15} /></Link>
+                                                </Button>
+                                                <Button
+                                                    variant="ghost" size="icon" className="h-9 w-9 hover:text-red-700 hover:bg-red-50"
+                                                    aria-label={`Delete ${scan.keyword}`} title="Delete"
+                                                    disabled={busy !== null}
+                                                    isLoading={busy === `delete-${scan.id}`}
+                                                    onClick={() => handleDelete(scan)}
+                                                >
+                                                    {busy !== `delete-${scan.id}` && <Trash2 size={15} />}
                                                 </Button>
                                             </div>
                                         </td>
                                     </tr>
-                                ))
-                            )}
-                        </tbody>
-                    </table>
-                </div>
-            </Card>
-
+                                ))}
+                            </tbody>
+                        </table>
+                        {filteredScans.length === 0 && (
+                            <div className="py-16 flex flex-col items-center text-center">
+                                <p className="font-bold text-gray-900">No scans match your filters</p>
+                                <Button variant="link" size="sm" onClick={() => { setSearchQuery(''); setStatusFilter('all'); }}>Clear filters</Button>
+                            </div>
+                        )}
+                    </Card>
+                </>
+            )}
         </div>
     );
 }

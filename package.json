@@ -1,13 +1,12 @@
 {
   "name": "gbpranktracker",
-  "version": "1.9.6",
+  "version": "1.10.0",
   "description": "GBP Rank Tracker — Local SEO Intelligence Platform",
   "main": "electron/dist/main.js",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint",
     "postinstall": "prisma generate",
     "electron:dev": "node scripts/electron-dev.js",
     "electron:compile": "tsc -p electron/tsconfig.json",
@@ -16,11 +15,12 @@
     "electron:build:mac": "npm run electron:prepare && electron-builder --mac",
     "electron:build:win": "npm run electron:prepare && electron-builder --win",
     "electron:build:linux": "npm run electron:prepare && electron-builder --linux",
-    "electron:publish": "npm run electron:prepare && electron-builder --publish always",
     "verify": "node scripts/verify-build.js --packaged",
     "test:splash": "electron scripts/test-splash.js",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p electron/tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "smoke": "node scripts/smoke-test.js",
+    "postal": "node scripts/build-postal-data.js --download"
   },
   "keywords": [],
   "author": "Danish Fareed",
@@ -49,7 +49,6 @@
     "jspdf-autotable": "^5.0.7",
     "leaflet": "^1.9.4",
     "lucide-react": "^0.563.0",
-    "natural": "^8.1.0",
     "next": "^16.1.6",
     "playwright-core": "^1.58.1",
     "prisma": "^5.22.0",
@@ -57,14 +56,10 @@
     "react-dom": "^19.2.4",
     "react-leaflet": "^5.0.0",
     "recharts": "^3.7.0",
-    "sentiment": "^5.0.2",
     "tailwind-merge": "^3.4.0",
-    "typescript": "^5.9.3",
-    "wink-eng-lite-web-model": "^1.8.1",
-    "wink-nlp": "^2.4.0"
+    "typescript": "^5.9.3"
   },
   "devDependencies": {
-    "@electron/rebuild": "^4.2.1",
     "autoprefixer": "^10.4.24",
     "electron": "^45.8.2",
     "electron-builder": "^26.18.0",

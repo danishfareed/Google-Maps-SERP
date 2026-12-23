@@ -21,9 +21,26 @@ export async function GET(req: Request) {
     }
 }
 
+const TEXT_FIELDS = ['placeId', 'address', 'phone', 'website', 'category', 'googleUrl', 'notes'];
+
+/** The database would reject these with an error the user cannot act on. */
+function validateFields(body: Record<string, unknown>): string | null {
+    for (const key of TEXT_FIELDS) {
+        if (body[key] != null && typeof body[key] !== 'string') return `${key} must be text`;
+    }
+    for (const [key, limit] of [['lat', 90], ['lng', 180]] as const) {
+        const value = body[key];
+        if (value != null && !(typeof value === 'number' && Math.abs(value) <= limit)) return `${key} must be a number from -${limit} to ${limit}`;
+    }
+    return null;
+}
+
 export async function POST(req: Request) {
+    const body = await req.json().catch(() => null);
+    const invalid = body ? validateFields(body) : 'Request body must be JSON';
+    if (invalid) return NextResponse.json({ error: invalid }, { status: 400 });
+
     try {
-        const body = await req.json();
         const name = typeof body.name === 'string' ? body.name.trim() : '';
 
         if (!name) {
@@ -53,8 +70,11 @@ export async function POST(req: Request) {
 }
 
 export async function PUT(req: Request) {
+    const body = await req.json().catch(() => null);
+    const invalid = body ? validateFields(body) : 'Request body must be JSON';
+    if (invalid) return NextResponse.json({ error: invalid }, { status: 400 });
+
     try {
-        const body = await req.json();
         const { id, ...fields } = body;
 
         if (!id) {
@@ -72,6 +92,11 @@ export async function PUT(req: Request) {
 
         if (data.name !== undefined && (typeof data.name !== 'string' || !(data.name as string).trim())) {
             return NextResponse.json({ error: 'Name cannot be empty' }, { status: 400 });
+        }
+
+        const existing = await prisma.savedBusiness.findUnique({ where: { id: String(id) } });
+        if (!existing) {
+            return NextResponse.json({ error: 'Business not found' }, { status: 404 });
         }
 
         const business = await prisma.savedBusiness.update({

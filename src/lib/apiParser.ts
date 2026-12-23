@@ -1,605 +1,399 @@
 /**
- * Google Maps API Data Parser
- * 
- * Parses the structured JSON data from Google Maps' window.APP_INITIALIZATION_STATE
- * This provides more accurate data extraction than DOM scraping.
- * 
- * Based on analysis of the Pleper extension's approach.
+ * Google Maps payload parser.
+ *
+ * Google Maps fills its result list from one JSON response
+ * (`/search?tbm=map&...`), and a business panel from another
+ * (`/maps/preview/place?...`). Both describe a business with the same
+ * positional array, so one reader serves scans and lookups alike.
+ *
+ * Everything here is pure and runs in Node and in the browser.
  */
 
-// Type definitions for extracted business data
-export interface APIExtractedBusiness {
-    name: string;
-    cid: string;
-    placeId: string;
-    categories: string[];
-    primaryCategory: string;
-    address: string;
-    phone: string;
-    website: string;
-    reviewCount: number;
-    rating: number;
-    imageCount?: number;
-    latitude: number;
-    longitude: number;
-    isVerified?: boolean;
-    isSAB: boolean;
-    businessProfileId?: string;
-    kgId?: string;
-    priceLevel?: string;
-    hours?: {
-        [day: string]: string;
-    };
-    attributes?: string[];
-    url?: string;
+import type { ScrapeResult } from './scraper';
+
+// ── Identifiers ──────────────────────────────────────────────────────────
+
+/**
+ * A business has three interchangeable identifiers:
+ *  - feature id  "0x89c25853c46c584d:0x2be347662f0035e" (map cell : customer id)
+ *  - CID         "197653116721562462" (the customer id, in decimal)
+ *  - Place ID    "ChIJTVhsxFNYwokRXgPwYnY0vgI" (both halves, base64 encoded)
+ */
+const FEATURE_ID = /0x([0-9a-f]{1,16}):0x([0-9a-f]{1,16})/i;
+const PLACE_ID = /ChIJ[A-Za-z0-9_-]+/;
+const FULL_PLACE_ID = /^ChIJ[A-Za-z0-9_-]{23}$/;
+
+function hexToDecimal(hex: string): string {
+    return BigInt('0x' + hex).toString();
+}
+
+/** Split a complete Place ID into its cell and customer id, both in hex. */
+function decodePlaceId(placeId: string): { cell: string; customer: string } | null {
+    if (!FULL_PLACE_ID.test(placeId)) return null;
+    const binary = atob(placeId.replace(/-/g, '+').replace(/_/g, '/') + '=');
+    const bytes = Array.from(binary, char => char.charCodeAt(0));
+    if (bytes.length !== 20 || bytes[11] !== 0x11) return null;
+    const littleEndianHex = (start: number) => bytes
+        .slice(start, start + 8)
+        .reverse()
+        .map(byte => byte.toString(16).padStart(2, '0'))
+        .join('');
+    return { cell: littleEndianHex(3), customer: littleEndianHex(12) };
+}
+
+/** Convert "0x...:0x..." to its "ChIJ..." Place ID, or '' when the cell half is missing. */
+export function featureIdToPlaceId(featureId: string): string {
+    const match = FEATURE_ID.exec(featureId || '');
+    if (!match || /^0+$/.test(match[1])) return '';
+    const littleEndianBytes = (hex: string) => (hex.padStart(16, '0').match(/../g) as string[])
+        .reverse()
+        .map(pair => parseInt(pair, 16));
+    const bytes = [0x0a, 0x12, 0x09, ...littleEndianBytes(match[1]), 0x11, ...littleEndianBytes(match[2])];
+    return btoa(String.fromCharCode(...bytes))
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/, '');
 }
 
 /**
- * Safely get nested array value
+ * Reduce any stored or scraped Place ID to a clean "ChIJ..." id.
+ * Accepts ids with a query string attached ("ChIJabc?authuser=0&hl=en"), ids
+ * embedded in a URL, and hex feature ids. Returns '' when there is none, which
+ * includes a bare CID: that holds only half of a Place ID.
  */
-function safeGet<T>(obj: unknown, ...path: (string | number)[]): T | undefined {
-    let current: unknown = obj;
+export function normalizePlaceId(raw: unknown): string {
+    if (typeof raw !== 'string') return '';
+    return PLACE_ID.exec(raw)?.[0] || featureIdToPlaceId(raw);
+}
+
+/**
+ * Reduce any identifier (CID, hex feature id, Place ID, polluted or not) to the
+ * decimal CID, or '' when it holds none. Two identifiers name the same business
+ * exactly when their CIDs are equal, so this is the value to compare.
+ */
+export function normalizeCid(raw: unknown): string {
+    if (typeof raw !== 'string' && typeof raw !== 'number' && typeof raw !== 'bigint') return '';
+    const text = String(raw).trim();
+    if (/^\d+$/.test(text)) return text;
+
+    const feature = FEATURE_ID.exec(text);
+    if (feature) return hexToDecimal(feature[2]);
+
+    const placeId = PLACE_ID.exec(text)?.[0];
+    const decoded = placeId ? decodePlaceId(placeId) : null;
+    return decoded ? hexToDecimal(decoded.customer) : '';
+}
+
+// ── Payloads ─────────────────────────────────────────────────────────────
+
+export interface MapsPayload {
+    /** list: several results; place: Google went straight to one business; empty: no matches. */
+    kind: 'list' | 'place' | 'empty';
+    /** Organic results in on-screen order, without ads or duplicates, ranked from 1. */
+    results: ScrapeResult[];
+    /** How many organic entries Google sent, before duplicates were removed. */
+    listed: number;
+    /** CIDs of the paid placements sent alongside the results. */
+    adCids: string[];
+}
+
+/** Positions inside the array that describes one business. */
+const FIELD = {
+    addressParts: 2,
+    rating: 4,
+    website: 7,
+    coordinates: 9,
+    featureId: 10,
+    name: 11,
+    categories: 13,
+    nameAndAddress: 18,
+    photos: 37,
+    address: 39,
+    hidesAddress: 40,
+    placeId: 78,
+    serviceAreaOnly: 170,
+    phone: 178,
+    profile: 181,
+    hours: 203,
+} as const;
+
+/** Positions inside the response itself. */
+const RESPONSE = { query: 0, ads: 2, place: 6, listings: 64 } as const;
+
+/** A response describing real results is hundreds of KB; an empty one is about 2 KB. */
+const MAX_EMPTY_RESPONSE = 50_000;
+
+const AD_LINK = /https?:\/\/(?:www\.)?google(?:adservices)?\.[a-z.]+\/(?:pagead\/)?aclk\?/i;
+
+function get(source: unknown, ...path: (string | number)[]): any {
+    let current: any = source;
     for (const key of path) {
-        if (current === null || current === undefined) return undefined;
-        if (typeof current !== 'object') return undefined;
-        current = (current as Record<string | number, unknown>)[key];
+        if (current === null || typeof current !== 'object') return undefined;
+        current = current[key];
     }
-    return current as T;
+    return current;
 }
 
-/**
- * Convert hex CID to decimal
- */
-function hexCidToDecimal(hexCid: string): string {
+const asText = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+const asNumber = (value: unknown): number | undefined => (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
+
+/** Undo Google's anti-JSON prefix, and the envelope used for later pages. */
+function decodeResponse(raw: string): unknown {
+    const text = raw.trimStart().replace(/^\)\]\}'\s*/, '').replace(/\/\*""\*\/\s*$/, '');
     try {
-        // Remove 0x prefix if present
-        const hex = hexCid.replace('0x', '');
-        return BigInt('0x' + hex).toString();
+        const data = JSON.parse(text);
+        return data && typeof data.d === 'string' ? decodeResponse(data.d) : data;
     } catch {
-        return hexCid;
-    }
-}
-
-/**
- * Parse search results from the /search?tbm=map response
- * The data structure is a deeply nested array
- */
-export function parseSearchResults(rawData: string): APIExtractedBusiness[] {
-    const businesses: APIExtractedBusiness[] = [];
-
-    try {
-        // The response starts with )]}'  which needs to be stripped
-        let cleanData = rawData;
-        if (cleanData.startsWith(")]}'\n")) {
-            cleanData = cleanData.substring(5);
-        }
-        if (cleanData.endsWith('/*""*/')) {
-            cleanData = cleanData.slice(0, -6);
-        }
-
-        const data = JSON.parse(cleanData);
-
-        // The search results are typically in data[0][1] or similar nested structure
-        // This structure can vary, so we look for arrays of business entities
-        const searchResults = findBusinessEntities(data);
-
-        for (const entity of searchResults) {
-            const business = parseBusinessEntity(entity);
-            if (business) {
-                businesses.push(business);
-            }
-        }
-    } catch (error) {
-        console.error('[APIParser] Error parsing search results:', error);
-    }
-
-    return businesses;
-}
-
-/**
- * Find business entities in the nested data structure
- * Google Maps uses deeply nested arrays with specific patterns
- */
-function findBusinessEntities(data: unknown): unknown[] {
-    const entities: unknown[] = [];
-
-    function traverse(obj: unknown, depth: number = 0): void {
-        if (depth > 15) return; // Prevent too deep recursion
-
-        if (Array.isArray(obj)) {
-            // Check if this looks like a business entity
-            // Business entities typically have a specific structure with name, CID, categories
-            if (isBusinessEntity(obj)) {
-                entities.push(obj);
-            } else {
-                // Continue searching
-                for (const item of obj) {
-                    traverse(item, depth + 1);
-                }
-            }
-        } else if (obj && typeof obj === 'object') {
-            for (const key of Object.keys(obj)) {
-                traverse((obj as Record<string, unknown>)[key], depth + 1);
-            }
-        }
-    }
-
-    traverse(data);
-    return entities;
-}
-
-/**
- * Check if an array looks like a business entity
- * Business entities have specific patterns:
- * - Index 11 or 14 typically contains the name
- * - Index 10 contains CID hex string (0x...)
- * - Index 13 or similar contains categories array
- */
-function isBusinessEntity(arr: unknown[]): boolean {
-    if (arr.length < 15) return false;
-
-    // Check for typical patterns
-    // Pattern 1: arr[11] is name (string), arr[10] has hex format
-    const hasName = typeof safeGet(arr, 11) === 'string' &&
-        (safeGet<string>(arr, 11) || '').length > 0 &&
-        (safeGet<string>(arr, 11) || '').length < 200;
-
-    const hasCid = typeof safeGet(arr, 10) === 'string' &&
-        (safeGet<string>(arr, 10) || '').includes('0x');
-
-    // Pattern 2: Categories are typically in arr[13]
-    const hasCategories = Array.isArray(safeGet(arr, 13));
-
-    return hasName && (hasCid || hasCategories);
-}
-
-/**
- * Parse a single business entity from the nested array structure
- */
-function parseBusinessEntity(entity: unknown): APIExtractedBusiness | null {
-    if (!Array.isArray(entity)) return null;
-
-    try {
-        // Extract name - typically at index 11
-        const name = safeGet<string>(entity, 11) || '';
-        if (!name) return null;
-
-        // Extract CID from index 10 (format: 0x...:0x...)
-        let cid = '';
-        const cidRaw = safeGet<string>(entity, 10) || '';
-        if (cidRaw.includes('0x')) {
-            const cidMatch = cidRaw.match(/0x[\da-fA-F]+:0x([\da-fA-F]+)/);
-            if (cidMatch) {
-                cid = hexCidToDecimal(cidMatch[1]);
-            }
-        }
-
-        // Extract Place ID - typically at index 78 or in nested structure
-        let placeId = safeGet<string>(entity, 78) || '';
-        if (!placeId) {
-            // Try alternative location
-            placeId = safeGet<string>(entity, 0, 0, 0, 1) || '';
-        }
-
-        // Extract categories - typically at index 13
-        const categoriesRaw = safeGet<unknown[]>(entity, 13) || [];
-        const categories: string[] = [];
-        if (Array.isArray(categoriesRaw)) {
-            for (const cat of categoriesRaw) {
-                if (typeof cat === 'string') {
-                    categories.push(cat);
-                } else if (Array.isArray(cat) && typeof cat[0] === 'string') {
-                    categories.push(cat[0]);
-                }
-            }
-        }
-
-        // Extract address - typically at index 18 or in address array
-        const address = safeGet<string>(entity, 18) ||
-            safeGet<string>(entity, 2) ||
-            safeGet<string>(entity, 39) || '';
-
-        // Extract phone - typically at index 178 nested
-        let phone = safeGet<string>(entity, 178, 0, 3) ||
-            safeGet<string>(entity, 178, 0, 0) ||
-            safeGet<string>(entity, 7, 0) || '';
-
-        // Extract website - typically at index 7 or 176
-        const website = safeGet<string>(entity, 7, 1) ||
-            safeGet<string>(entity, 176, 0, 5) || '';
-
-        // Extract rating - typically at index 4 nested  
-        const rating = safeGet<number>(entity, 4, 7) ||
-            safeGet<number>(entity, 4, 0) || 0;
-
-        // Extract review count - typically at index 4 nested
-        const reviewCount = safeGet<number>(entity, 4, 8) ||
-            safeGet<number>(entity, 4, 1) || 0;
-
-        // Extract coordinates - typically at index 9
-        const latitude = safeGet<number>(entity, 9, 2) ||
-            safeGet<number>(entity, 9, 0) || 0;
-        const longitude = safeGet<number>(entity, 9, 3) ||
-            safeGet<number>(entity, 9, 1) || 0;
-
-        // Extract image count
-        const imageCount = safeGet<number>(entity, 6, 1) || undefined;
-
-        // Extract price level ($, $$, etc) - typically at index 4
-        const priceLevel = safeGet<string>(entity, 4, 2) || undefined;
-
-        // Check if SAB (Service Area Business) - no physical address shown
-        // Logic from scraper.ts: if it has digits, it's likely physical
-        const isPhysicalAddress = address && /\d/.test(address);
-        const servesTextRaw = (safeGet(entity, 25) || safeGet(entity, 24) || '');
-        const servesText = String(servesTextRaw).toLowerCase();
-        const hasServesIndicator = servesText.includes('serves') || servesText.includes('service area') || servesText.includes('serving');
-        const explicitSABFlag = safeGet(entity, 24) === true || safeGet(entity, 49) === 1 || safeGet(entity, 49) === true;
-
-        let isSAB = !address || address === 'hidden';
-
-        if (explicitSABFlag) {
-            isSAB = true;
-        } else if (hasServesIndicator && !isPhysicalAddress) {
-            isSAB = true;
-        }
-
-        // Final override: if there's an address with a number, it's NOT an SAB
-        if (address && /\d+/.test(address)) {
-            isSAB = false;
-        }
-
-        // Build URL
-        const url = cid ? `https://www.google.com/maps?cid=${cid}` : '';
-
-        return {
-            name,
-            cid,
-            placeId,
-            categories,
-            primaryCategory: categories[0] || '',
-            address: address === 'hidden' ? '' : address,
-            phone: phone || '',
-            website: website || '',
-            reviewCount,
-            rating,
-            imageCount,
-            latitude,
-            longitude,
-            isSAB,
-            priceLevel,
-            url
-        };
-    } catch (error) {
-        console.error('[APIParser] Error parsing entity:', error);
         return null;
     }
 }
 
-/**
- * Parse APP_INITIALIZATION_STATE from page HTML
- * This extracts the JSON data embedded in the page
- */
-export function parseAppInitializationState(html: string): unknown | null {
-    try {
-        // Find the APP_INITIALIZATION_STATE assignment
-        const startMarker = 'window.APP_INITIALIZATION_STATE=';
-        const startIdx = html.indexOf(startMarker);
-        if (startIdx === -1) return null;
+function isBusiness(value: unknown): value is unknown[] {
+    return Array.isArray(value)
+        && asText(value[FIELD.name]).length > 0
+        && (FEATURE_ID.test(asText(value[FIELD.featureId])) || PLACE_ID.test(asText(value[FIELD.placeId])));
+}
 
-        // Find the end of the JSON (it ends with ;</script> or similar)
-        let jsonStart = startIdx + startMarker.length;
-        let depth = 0;
-        let inString = false;
-        let escaped = false;
-        let jsonEnd = jsonStart;
-
-        for (let i = jsonStart; i < html.length; i++) {
-            const char = html[i];
-
-            if (escaped) {
-                escaped = false;
-                continue;
-            }
-
-            if (char === '\\') {
-                escaped = true;
-                continue;
-            }
-
-            if (char === '"' && !escaped) {
-                inString = !inString;
-                continue;
-            }
-
-            if (inString) continue;
-
-            if (char === '[' || char === '{') depth++;
-            if (char === ']' || char === '}') depth--;
-
-            if (depth === 0 && i > jsonStart) {
-                jsonEnd = i + 1;
-                break;
-            }
-        }
-
-        const jsonStr = html.substring(jsonStart, jsonEnd);
-        return JSON.parse(jsonStr);
-    } catch (error) {
-        console.error('[APIParser] Error parsing APP_INITIALIZATION_STATE:', error);
-        return null;
-    }
+/** Find the largest list of businesses anywhere outside the ad section. */
+function searchForListings(data: unknown[]): unknown[][] {
+    let best: unknown[][] = [];
+    const visit = (node: unknown, depth: number) => {
+        if (depth > 8 || !Array.isArray(node)) return;
+        const businesses = node
+            .map(item => (isBusiness(item) ? item : Array.isArray(item) ? item.find(isBusiness) : undefined))
+            .filter(Boolean) as unknown[][];
+        if (businesses.length > Math.max(1, best.length)) best = businesses;
+        for (const item of node) visit(item, depth + 1);
+    };
+    data.forEach((section, index) => { if (index !== RESPONSE.ads) visit(section, 1); });
+    return best;
 }
 
 /**
- * Alternative parser: Extract from search XHR response directly
- * This parses the specific format from /search?tbm=map responses
+ * Read a Google Maps response. Returns null when it is not one we understand,
+ * which is different from an empty result list (`kind: 'empty'`).
  */
-export function parseMapSearchXHR(responseText: string): APIExtractedBusiness[] {
-    const businesses: APIExtractedBusiness[] = [];
+export function parseMapsPayload(raw: string): MapsPayload | null {
+    if (!raw) return null;
+    const data = decodeResponse(raw);
+    if (!Array.isArray(data)) return null;
 
-    try {
-        // Strip the prefix )]}'\n if present
-        let jsonStr = responseText;
-        if (jsonStr.startsWith(")]}'")) {
-            jsonStr = jsonStr.substring(jsonStr.indexOf('\n') + 1);
-        }
-        // Strip suffix /*""*/ if present
-        if (jsonStr.endsWith('/*""*/')) {
-            jsonStr = jsonStr.slice(0, -6);
-        }
+    const listings = get(data, RESPONSE.listings);
+    const hasListings = Array.isArray(listings) && listings.length > 0;
+    let businesses: unknown[][] = [];
+    let kind: MapsPayload['kind'] = 'list';
 
-        const data = JSON.parse(jsonStr);
+    if (hasListings) {
+        businesses = listings
+            .filter((entry: unknown) => !AD_LINK.test(JSON.stringify(entry)))
+            .map((entry: unknown) => get(entry, 1))
+            .filter(isBusiness);
+    }
+    if (businesses.length === 0) {
+        const direct = get(data, RESPONSE.query, 1);
+        businesses = (Array.isArray(direct) ? direct : []).map((entry: unknown) => get(entry, 14)).filter(isBusiness);
+        if (businesses.length === 0 && isBusiness(get(data, RESPONSE.place))) businesses = [get(data, RESPONSE.place)];
+        if (businesses.length === 1) kind = 'place';
+    }
+    if (businesses.length === 0) businesses = searchForListings(data);
 
-        // Navigate to the business listings
-        // Structure: data.d → array of results
-        // Each result: [null, null, [businessData], ...]
-
-        // Try different known paths
-        const paths = [
-            [0, 1],      // Common path
-            [0, 1, 0],   // Alternative
-            ['d'],       // Named property
-        ];
-
-        let listings: unknown[] | null = null;
-        for (const path of paths) {
-            const attempt = safeGet<unknown[]>(data, ...path as (string | number)[]);
-            if (Array.isArray(attempt) && attempt.length > 0) {
-                listings = attempt;
-                break;
-            }
-        }
-
-        if (!listings) {
-            // Try to find it by traversing
-            listings = findListingsArray(data);
-        }
-
-        if (listings) {
-            for (let i = 0; i < listings.length; i++) {
-                const item = listings[i];
-                if (Array.isArray(item)) {
-                    // Look for the business data within each item
-                    const businessData = findBusinessDataInItem(item);
-                    if (businessData) {
-                        const business = parseListingFromData(businessData, i + 1);
-                        if (business) {
-                            businesses.push(business);
-                        }
-                    }
-                }
-            }
-        }
-    } catch (error) {
-        console.error('[APIParser] Error parsing map search XHR:', error);
+    if (businesses.length === 0) {
+        const answersQuery = typeof get(data, RESPONSE.query, 0) === 'string' && Array.isArray(get(data, RESPONSE.query, 1));
+        if (!answersQuery || hasListings || raw.length > MAX_EMPTY_RESPONSE) return null;
+        return { kind: 'empty', results: [], listed: 0, adCids: [] };
     }
 
-    return businesses;
+    return {
+        kind,
+        results: rankResults(businesses.map(toScrapeResult)),
+        listed: businesses.length,
+        adCids: readAdCids(get(data, RESPONSE.ads)),
+    };
+}
+
+function readAdCids(section: unknown): string[] {
+    const cids = new Set<string>();
+    const visit = (node: unknown, depth: number) => {
+        if (depth > 6 || !Array.isArray(node)) return;
+        if (typeof node[0] === 'string' && FEATURE_ID.test(node[0])) cids.add(normalizeCid(node[0]));
+        for (const item of node) visit(item, depth + 1);
+    };
+    visit(section, 0);
+    return [...cids];
+}
+
+const identityOf = (result: ScrapeResult): string =>
+    result.cid || result.placeId || `${result.name}|${result.address || ''}`.toLowerCase();
+
+/** Drop repeats of the same business and number what remains from 1. */
+export function rankResults(results: ScrapeResult[]): ScrapeResult[] {
+    const seen = new Set<string>();
+    return results
+        .filter(result => {
+            const identity = identityOf(result);
+            if (seen.has(identity)) return false;
+            seen.add(identity);
+            return true;
+        })
+        .map((result, index) => ({ ...result, rank: index + 1 }));
+}
+
+/** Convert one positional business array. The caller assigns the rank. */
+function toScrapeResult(business: unknown[]): ScrapeResult {
+    const name = asText(business[FIELD.name]);
+    const featureId = asText(business[FIELD.featureId]);
+    const placeId = normalizePlaceId(business[FIELD.placeId]) || normalizePlaceId(featureId);
+    const cid = normalizeCid(featureId) || normalizeCid(placeId);
+    const address = readAddress(business, name);
+    const categories = (Array.isArray(business[FIELD.categories]) ? business[FIELD.categories] as unknown[] : [])
+        .map(category => asText(Array.isArray(category) ? category[0] : category))
+        .filter(Boolean);
+    const isSAB = business[FIELD.hidesAddress] === 1 || business[FIELD.serviceAreaOnly] === 1 || !address;
+    const profileId = String(get(business, FIELD.profile, 5) || '');
+    const status = asText(get(business, FIELD.hours, 1, 4, 0));
+
+    const result: ScrapeResult = {
+        name,
+        rating: asNumber(get(business, FIELD.rating, 7)),
+        reviews: asNumber(get(business, FIELD.rating, 8)) || 0,
+        address,
+        url: cid ? `https://www.google.com/maps?cid=${cid}` : '',
+        rank: 0,
+        category: categories[0] || '',
+        isSAB,
+        phone: asText(get(business, FIELD.phone, 0, 0)) || asText(get(business, FIELD.phone, 0, 3)) || undefined,
+        website: readWebsite(get(business, FIELD.website, 0)),
+        priceLevel: asText(get(business, FIELD.rating, 2)) || undefined,
+        cid: cid || undefined,
+        placeId: placeId || undefined,
+        businessProfileId: /^\d{10,20}$/.test(profileId) ? profileId : undefined,
+        allCategories: categories.length > 0 ? categories : undefined,
+        photosCount: asNumber(get(business, FIELD.photos, 1)),
+        openNow: status ? isOpenStatus(status) : undefined,
+        lat: asNumber(get(business, FIELD.coordinates, 2)),
+        lng: asNumber(get(business, FIELD.coordinates, 3)),
+    };
+    return { ...result, profileCompleteness: scoreCompleteness(result) };
+}
+
+function readAddress(business: unknown[], name: string): string {
+    const address = asText(business[FIELD.address]);
+    if (address) return address;
+    const parts = business[FIELD.addressParts];
+    if (Array.isArray(parts) && parts.length > 0) return parts.map(asText).filter(Boolean).join(', ');
+    const full = asText(business[FIELD.nameAndAddress]);
+    return full.startsWith(`${name}, `) ? full.slice(name.length + 2) : '';
+}
+
+function readWebsite(value: unknown): string | undefined {
+    let url = asText(value);
+    if (url.startsWith('/url?')) url = new URLSearchParams(url.slice(5)).get('q') || '';
+    return /^https?:\/\//i.test(url) ? url : undefined;
+}
+
+/** "Open 24 hours", "Open · Closes 9 PM", "Closes soon · 8 PM" are open; "Opens 9 AM", "Closed" are not. */
+function isOpenStatus(status: string): boolean {
+    return /^(open\b|closes soon)/i.test(status);
+}
+
+/** The 0-100 score documented on the Help page. */
+function scoreCompleteness(business: ScrapeResult): number {
+    const categories = business.allCategories?.length || 0;
+    let score = 0;
+    if (business.name) score += 15;
+    if (business.address) score += 15;
+    if (business.rating) score += 10;
+    if (business.reviews) score += 10;
+    if (business.phone) score += 10;
+    if (business.website) score += 10;
+    if (categories > 0) score += 10;
+    if (categories > 1) score += 5;
+    if (business.priceLevel) score += 5;
+    if (!business.isSAB) score += 5;
+    if (business.yearsInBusiness) score += 5;
+    return score;
+}
+
+// ── Result cards ─────────────────────────────────────────────────────────
+
+/** What a result card shows on screen, read from the page. */
+export interface ListCard {
+    name: string;
+    href: string;
+    /** Visible text, one entry per line. */
+    lines: string[];
+    /** Accessible label of the star rating, e.g. "4.7 stars 74 Reviews". */
+    ratingLabel: string;
+    website: string;
+    sponsored: boolean;
+}
+
+const PHONE = /^\+?[\d\s().-]{7,}$/;
+const ICON_GLYPHS = /[\uE000-\uF8FF]/g;
+
+/**
+ * Read a result from its on-screen card. Cards abbreviate the address and show
+ * only the primary category, so this backs up the payload rather than replacing it.
+ */
+export function parseListCard(card: ListCard): ScrapeResult {
+    const segments = (line: string) => line.replace(ICON_GLYPHS, '').split('·').map(part => part.trim()).filter(Boolean);
+    const lines = card.lines.map(line => line.trim()).filter(line => line && line !== card.name);
+    const cid = normalizeCid(card.href);
+    const coordinates = readCoordinates(card.href);
+
+    // "Plumber · 166 W Washington St" sits between the rating and the opening hours.
+    const isStatus = (line: string) => /^(open|opens|closed|closes|temporarily|permanently)\b/i.test(line);
+    const isRating = (line: string) => /^(\d([.,]\d)?|\([\d,.]+\).*|no reviews)$/i.test(line);
+    const summary = lines.find(line => !isRating(line) && !isStatus(line) && !/^sponsored$/i.test(line));
+    const [category = '', ...details] = summary ? segments(summary) : [];
+    const address = details.filter(part => !PHONE.test(part) && !/^[$€£₹]/.test(part)).pop() || '';
+    const phone = lines.flatMap(segments).find(part => PHONE.test(part) && part.replace(/\D/g, '').length >= 7);
+    const status = lines.find(isStatus);
+    const years = lines.join(' ').match(/(\d+)\+?\s+years?\s+in\s+business/i);
+
+    const rating = card.ratingLabel.match(/^([\d.]+)\s+stars?/i);
+    const reviews = card.ratingLabel.match(/([\d,]+)\s+reviews?/i);
+
+    const result: ScrapeResult = {
+        name: card.name,
+        rating: rating ? parseFloat(rating[1]) : undefined,
+        reviews: reviews ? parseInt(reviews[1].replace(/,/g, ''), 10) : 0,
+        address,
+        url: cid ? `https://www.google.com/maps?cid=${cid}` : card.href,
+        rank: 0,
+        category,
+        // Hotel cards leave out the address, the hours and the phone alike; there it means nothing.
+        isSAB: !address && !!(phone || status),
+        phone,
+        website: /^https?:\/\//i.test(card.website) ? card.website : undefined,
+        cid: cid || undefined,
+        placeId: normalizePlaceId(card.href) || undefined,
+        allCategories: category ? [category] : undefined,
+        openNow: status ? isOpenStatus(status) : undefined,
+        yearsInBusiness: years ? parseInt(years[1], 10) : undefined,
+        lat: coordinates?.lat,
+        lng: coordinates?.lng,
+    };
+    return { ...result, profileCompleteness: scoreCompleteness(result) };
+}
+
+/** The business location in a Maps link (`!3d<lat>!4d<lng>`), not the map viewport. */
+export function readCoordinates(url: string): { lat: number; lng: number } | null {
+    const match = /!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/.exec(url);
+    return match ? { lat: parseFloat(match[1]), lng: parseFloat(match[2]) } : null;
 }
 
 /**
- * Find the main listings array in the response
+ * Put the results in the order shown on screen. The payload normally already
+ * matches; this settles any difference in favour of what a searcher sees, and
+ * fills in a card the payload did not describe.
  */
-function findListingsArray(data: unknown): unknown[] | null {
-    if (!data || typeof data !== 'object') return null;
-
-    // Recursively search for an array that contains business-like items
-    function search(obj: unknown, depth: number = 0): unknown[] | null {
-        if (depth > 8) return null;
-
-        if (Array.isArray(obj)) {
-            // Check if this array contains business-like items
-            const businessItems = obj.filter((item, idx) => {
-                if (!Array.isArray(item)) return false;
-                // Business items typically have a specific nested structure
-                const hasInfo = item.length > 5;
-                return hasInfo && idx > 0; // Skip first item often metadata
-            });
-
-            if (businessItems.length >= 3) {
-                return businessItems;
-            }
-
-            // Search within
-            for (const item of obj) {
-                const result = search(item, depth + 1);
-                if (result) return result;
-            }
-        } else if (obj && typeof obj === 'object') {
-            for (const key of Object.keys(obj)) {
-                const result = search((obj as Record<string, unknown>)[key], depth + 1);
-                if (result) return result;
-            }
-        }
-
-        return null;
-    }
-
-    return search(data);
-}
-
-/**
- * Find business data within a listing item
- */
-function findBusinessDataInItem(item: unknown[]): unknown[] | null {
-    // The business data is typically nested within the item
-    // Structure varies, but usually item[14] or item[0][14] contains the main data
-
-    const directData = safeGet<unknown[]>(item, 14);
-    if (Array.isArray(directData) && directData.length > 10) {
-        return directData;
-    }
-
-    const nestedData = safeGet<unknown[]>(item, 0, 14);
-    if (Array.isArray(nestedData) && nestedData.length > 10) {
-        return nestedData;
-    }
-
-    // Try finding by pattern matching
-    function findData(arr: unknown[]): unknown[] | null {
-        for (const elem of arr) {
-            if (Array.isArray(elem) && elem.length > 15) {
-                // Check if it has name-like data at index 11
-                const nameCandidate = safeGet(elem, 11);
-                if (typeof nameCandidate === 'string' && nameCandidate.length > 1) {
-                    return elem;
-                }
-            }
-            if (Array.isArray(elem)) {
-                const found = findData(elem);
-                if (found) return found;
-            }
-        }
-        return null;
-    }
-
-    return findData(item);
-}
-
-/**
- * Parse a listing from the extracted data array
- * This handles the Google Maps internal data structure
- */
-function parseListingFromData(data: unknown[], rank: number): APIExtractedBusiness | null {
-    try {
-        // Index mappings (these can vary, so we try multiple)
-        // 11: name
-        // 10: place reference (contains CID)
-        // 13: categories
-        // 18/39: address
-        // 7/178: phone
-        // 4: rating/reviews
-        // 9: coordinates
-
-        const name = getString(data, [11]) ||
-            getString(data, [0, 11]) ||
-            getString(data, [14, 11]);
-
-        if (!name) return null;
-
-        // CID from place reference
-        let cid = '';
-        const placeRef = getString(data, [10]) || getString(data, [0, 10]) || '';
-        if (placeRef.includes('0x')) {
-            const cidMatch = placeRef.match(/0x[\da-fA-F]+:0x([\da-fA-F]+)/);
-            if (cidMatch) {
-                cid = hexCidToDecimal(cidMatch[1]);
-            }
-        }
-
-        // Place ID
-        let placeId = getString(data, [78]) || getString(data, [0, 78]) || '';
-        if (!placeId) {
-            // Try extracting from another location
-            const ftid = getString(data, [0, 0, 1]);
-            if (ftid) placeId = ftid;
-        }
-
-        // Categories
-        const categories: string[] = [];
-        const catArr = getArray(data, [13]) || getArray(data, [14, 13]) || [];
-        for (const cat of catArr) {
-            if (typeof cat === 'string') {
-                categories.push(cat);
-            } else if (Array.isArray(cat) && typeof cat[0] === 'string') {
-                categories.push(cat[0]);
-            }
-        }
-
-        // Address
-        const address = getString(data, [18]) ||
-            getString(data, [39]) ||
-            getString(data, [2]) ||
-            getString(data, [14, 18]) || '';
-
-        // Phone
-        const phone = getString(data, [178, 0, 3]) ||
-            getString(data, [178, 0, 0]) ||
-            getString(data, [7, 0]) ||
-            getString(data, [14, 178, 0, 3]) || '';
-
-        // Website
-        const website = getString(data, [7, 1]) ||
-            getString(data, [176, 0, 5]) ||
-            getString(data, [7]) || '';
-
-        // Rating & Reviews (usually in index 4)
-        const ratingArr = getArray(data, [4]) || getArray(data, [14, 4]) || [];
-        const rating = getNumber(ratingArr, [7]) || getNumber(ratingArr, [0]) || 0;
-        const reviewCount = getNumber(ratingArr, [8]) || getNumber(ratingArr, [1]) || 0;
-
-        // Coordinates (usually in index 9)
-        const coordArr = getArray(data, [9]) || getArray(data, [14, 9]) || [];
-        const latitude = getNumber(coordArr, [2]) || getNumber(coordArr, [0]) || 0;
-        const longitude = getNumber(coordArr, [3]) || getNumber(coordArr, [1]) || 0;
-
-        // Image count
-        const imageCount = getNumber(data, [6, 1]) || undefined;
-
-        // Price level
-        const priceLevel = getString(data, [4, 2]) || undefined;
-
-        // SAB detection
-        const isPhysicalAddress = address && /\d/.test(address);
-        const isSAB = (!address || address.toLowerCase().includes('serves')) && !isPhysicalAddress;
-
-        return {
-            name,
-            cid,
-            placeId,
-            categories,
-            primaryCategory: categories[0] || '',
-            address,
-            phone,
-            website,
-            reviewCount,
-            rating,
-            imageCount,
-            latitude,
-            longitude,
-            isSAB,
-            priceLevel,
-            url: cid ? `https://www.google.com/maps?cid=${cid}` : ''
-        };
-    } catch (error) {
-        console.error('[APIParser] Error parsing listing data:', error);
-        return null;
-    }
-}
-
-// Helper functions for safe nested access
-function getString(obj: unknown, path: (number | string)[]): string {
-    const val = safeGet<string>(obj, ...path);
-    return typeof val === 'string' ? val : '';
-}
-
-function getNumber(obj: unknown, path: (number | string)[]): number {
-    const val = safeGet<number>(obj, ...path);
-    return typeof val === 'number' ? val : 0;
-}
-
-function getArray(obj: unknown, path: (number | string)[]): unknown[] {
-    const val = safeGet<unknown[]>(obj, ...path);
-    return Array.isArray(val) ? val : [];
+export function alignWithScreen(results: ScrapeResult[], cards: ListCard[], adCids: string[] = []): ScrapeResult[] {
+    const known = new Map(results.map(result => [result.cid, result]));
+    const shown = cards
+        .filter(card => !card.sponsored)
+        .map(parseListCard)
+        .filter(card => card.cid && (known.has(card.cid) || !adCids.includes(card.cid)))
+        .map(card => known.get(card.cid) || card);
+    return rankResults([...shown, ...results]);
 }

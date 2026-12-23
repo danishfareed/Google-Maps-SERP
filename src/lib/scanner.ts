@@ -1,11 +1,47 @@
 import { prisma } from './prisma';
-import { generateGrid } from './grid';
-import { scrapeGMB } from './scraper';
-import { Browser, BrowserContext, Page } from 'playwright-core';
-import { launchChromium, getElectronLaunchDefaults } from './browser';
+import { pointsForScan, type GridPoint } from './grid';
+import { scrapeGMB, type ScrapeResult } from './scraper';
+import type { Browser, BrowserContext, BrowserContextOptions, Page } from 'playwright-core';
+import { launchChromium, getElectronLaunchDefaults, desktopUserAgent } from './browser';
 import { logger } from './logger';
 import { dispatchWebhook } from './webhookDispatcher';
-import type { Scan } from '@prisma/client';
+import { checkProxy } from './proxy-tester';
+import { classifyScrapeError, describeError, explainScrapeError } from './scrapeErrors';
+import { identifyByName, listingIds, matchTarget } from './rankMatch';
+import { createRunId, runStartedAt } from './runId';
+import { compareRuns, pointKey, summarizeRun, type RunComparison, type RunSummary } from './runStats';
+import type { Prisma, Proxy, Scan } from '@prisma/client';
+
+/** Pacing of a scan. Kept together so tests can run without waiting. */
+export const scanTiming = {
+    /** Random pause between two grid points. */
+    pointDelayMs: [2000, 5000] as [number, number],
+    /** First retry pause of a point, doubled for each further attempt. */
+    retryDelayMs: 2000,
+    /** Pause after several points failed in a row. */
+    cooldownMs: 60_000,
+    /** Upper limit for a single attempt, in case the page hangs. */
+    attemptTimeoutMs: 180_000,
+};
+
+const MAX_ATTEMPTS = 3;
+/** Points failing in a row before a cooldown, and cooldowns in a row before giving up. */
+const FAILURES_BEFORE_COOLDOWN = 5;
+const MAX_COOLDOWNS = 2;
+/** Problems a proxy may cause before it is tested and possibly retired. */
+const PROXY_STRIKES = 2;
+/** Average movement, in positions, worth telling the user about. */
+const ALERT_THRESHOLD = 0.5;
+/** Share of unreadable points from which the user is told that a finished scan is incomplete. */
+const INCOMPLETE_ALERT_SHARE = 0.25;
+
+export type RunOutcome = 'completed' | 'failed' | 'stopped' | 'skipped';
+
+interface PointCapture {
+    results: ScrapeResult[];
+    /** Why the point could not be read; null when it was. */
+    error: string | null;
+}
 
 /**
  * Derives regional settings based on coordinates.
@@ -55,546 +91,530 @@ function getRegionalSettings(lat: number, lng: number) {
     return { locale, timezoneId };
 }
 
-/**
- * Normalize a business name for accurate matching.
- * Strips common suffixes, punctuation, and extra whitespace.
- */
-function normalizeBusinessName(name: string): string {
-    return name
-        .toLowerCase()
-        .replace(/[''`]/g, "'")  // Normalize quotes
-        .replace(/[^a-z0-9'\s]/g, ' ')  // Strip punctuation except apostrophes
-        .replace(/\b(llc|inc|corp|ltd|co|the|and|of)\b/g, '')  // Remove common suffixes/articles
-        .replace(/\s+/g, ' ')  // Collapse whitespace
-        .trim();
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise(resolve => {
+        if (signal?.aborted) return resolve();
+        const done = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', done);
+            resolve();
+        };
+        const timer = setTimeout(done, ms);
+        signal?.addEventListener('abort', done, { once: true });
+    });
 }
 
 /**
- * Check if two business names match, using normalized comparison.
- * STRICT: Only exact match, or full containment with minimum length guard.
- * This prevents "Cash" from matching "Cash For Cars" etc.
+ * Picks proxies for a run and keeps track of how they behave. A proxy is only
+ * marked DEAD after a separate connection test confirms it, because a slow page,
+ * a captcha or a lost Wi-Fi connection is not the proxy's fault.
  */
-function businessNamesMatch(scanName: string, resultName: string): boolean {
-    const normScan = normalizeBusinessName(scanName);
-    const normResult = normalizeBusinessName(resultName);
+class ProxyRotation {
+    private strikes = new Map<string, number>();
+    private benched = new Set<string>();
+    private warnedDirect = false;
 
-    if (!normScan || !normResult) return false;
+    constructor(readonly enabled: boolean) { }
 
-    // Exact match after normalization
-    if (normScan === normResult) return true;
+    static async load(): Promise<ProxyRotation> {
+        const setting = await prisma.globalSetting.findUnique({ where: { key: 'useSystemProxy' } });
+        return new ProxyRotation(setting?.value === 'false');
+    }
 
-    // Containment check with minimum length guard:
-    // Only allow if the shorter string is at least 10 chars to prevent false positives
-    const shorter = normScan.length < normResult.length ? normScan : normResult;
-    const longer = normScan.length < normResult.length ? normResult : normScan;
+    async pick(): Promise<Proxy | null> {
+        if (!this.enabled) return null;
 
-    if (shorter.length >= 10 && longer.includes(shorter)) return true;
+        const healthy = await prisma.proxy.findMany({ where: { enabled: true, status: { in: ['ACTIVE', 'UNTESTED'] } } });
+        const available = healthy.filter(p => !this.benched.has(p.id));
+        const active = available.filter(p => p.status === 'ACTIVE');
+        const pool = active.length > 0 ? active : available;
+        if (pool.length > 0) return pool[Math.floor(Math.random() * pool.length)];
 
-    return false;
-}
+        if (!this.warnedDirect) {
+            this.warnedDirect = true;
+            await logger.warn('[Proxy] No usable proxy left in the pool. Continuing with this computer\'s own connection.', 'SCANNER');
+        }
+        return null;
+    }
 
-export async function runScan(scanId: string) {
-    let browser: Browser | null = null;
-    let currentProxyId: string | null = null;
-    let scan: Scan | null = null;
+    async succeeded(proxy: Proxy): Promise<void> {
+        this.strikes.delete(proxy.id);
+        if (proxy.status !== 'ACTIVE') {
+            await prisma.proxy.updateMany({ where: { id: proxy.id }, data: { status: 'ACTIVE', lastTestedAt: new Date() } });
+        }
+    }
 
-    try {
-        await logger.info(`[Launcher] Initializing scanner process...`, 'SCANNER', { scanId });
-
-        scan = await prisma.scan.findUnique({
-            where: { id: scanId },
-        });
-
-        if (!scan) {
-            await logger.error(`[Launcher] Aborting: Scan ${scanId} not found in database.`, 'SCANNER');
+    async failed(proxy: Proxy, kind: ReturnType<typeof classifyScrapeError>): Promise<void> {
+        if (kind === 'blocked') {
+            // Google refuses this address for now; the proxy itself works
+            this.benched.add(proxy.id);
             return;
         }
+        if (kind !== 'proxy' && kind !== 'timeout') return;
 
-        // Generate or reuse the runId for this execution
-        const runId = scan.currentRunId || `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        const runAt = new Date();
+        const strikes = (this.strikes.get(proxy.id) ?? 0) + 1;
+        this.strikes.set(proxy.id, strikes);
+        if (kind !== 'proxy' && strikes < PROXY_STRIKES) return;
 
-        await prisma.scan.update({
-            where: { id: scanId },
-            data: { status: 'RUNNING', currentRunId: runId },
+        const test = await checkProxy(proxy.host, proxy.port, proxy.username, proxy.password);
+        if (test.localFault) return;
+        if (test.success) {
+            if (strikes >= PROXY_STRIKES) this.benched.add(proxy.id);
+            return;
+        }
+        await prisma.proxy.updateMany({ where: { id: proxy.id }, data: { status: 'DEAD', lastTestedAt: new Date() } });
+        await logger.warn(`[Proxy] ${proxy.host}:${proxy.port} marked DEAD: ${test.error}`, 'SCANNER');
+    }
+}
+
+/** Everything one execution of a scan needs. Lives from start to finish of a run. */
+class ScanRun {
+    private browser: Browser | null = null;
+    private proxies!: ProxyRotation;
+
+    constructor(
+        private scan: Scan,
+        private runId: string,
+        private signal?: AbortSignal,
+    ) { }
+
+    /**
+     * Whether this run still owns the scan. It does not after the user stopped or
+     * deleted it, or after a rerun gave the scan a new run id.
+     */
+    private async isCurrent(): Promise<boolean> {
+        if (this.signal?.aborted) return false;
+        const row = await prisma.scan.findUnique({
+            where: { id: this.scan.id },
+            select: { status: true, currentRunId: true },
         });
+        return row?.status === 'RUNNING' && row.currentRunId === this.runId;
+    }
 
-        await logger.info(`[Launcher] Status set to RUNNING for keyword: "${scan.keyword}" (runId: ${runId})`, 'SCANNER');
+    async execute(): Promise<RunOutcome> {
+        const closeBrowser = () => { void this.browser?.close().catch(() => { }); };
+        // Closing the browser makes the page being read fail at once, so a stop takes effect immediately
+        this.signal?.addEventListener('abort', closeBrowser, { once: true });
+        try {
+            return await this.capturePoints() ? await this.finish() : this.leave();
+        } catch (error) {
+            if (!(await this.isCurrent().catch(() => true))) return this.leave();
+            return await this.fail(error);
+        } finally {
+            this.signal?.removeEventListener('abort', closeBrowser);
+            await this.browser?.close().catch(() => { });
+        }
+    }
 
-        const points = scan.customPoints
-            ? JSON.parse(scan.customPoints)
-            : generateGrid(scan.centerLat, scan.centerLng, scan.radius, scan.gridSize, scan.shape as any);
+    private async leave(): Promise<RunOutcome> {
+        await logger.info(`Scan of "${this.scan.keyword}" stopped. Points captured so far are kept.`, 'SCANNER', { scanId: this.scan.id, runId: this.runId });
+        return 'stopped';
+    }
 
-        await logger.debug(`[Launcher] Generated ${points.length} coordinates for scan.`, 'SCANNER');
+    // ── Capturing ───────────────────────────────────────────────────────────
 
-        // ═══ SCAN RESUMABILITY ═══
-        // Check for already-completed points from a previous partial run (crash recovery)
-        const existingResults = await prisma.result.findMany({
-            where: { scanId, runId },
-            select: { lat: true, lng: true }
+    /** Visit every open point. Returns false when the run lost ownership of the scan. */
+    private async capturePoints(): Promise<boolean> {
+        const { scan, runId } = this;
+        const points = pointsForScan(scan);
+
+        // Points captured before an interruption are kept, failed ones get another chance
+        await prisma.result.deleteMany({ where: { scanId: scan.id, runId, error: { not: null } } });
+        const existing = await prisma.result.findMany({
+            where: { scanId: scan.id, runId },
+            select: { lat: true, lng: true, runAt: true },
         });
-        const completedPoints = new Set(
-            existingResults.map(r => `${r.lat.toFixed(6)},${r.lng.toFixed(6)}`)
-        );
-        const remainingPoints = points.filter(
-            (p: any) => !completedPoints.has(`${p.lat.toFixed(6)},${p.lng.toFixed(6)}`)
-        );
-        if (existingResults.length > 0) {
-            await logger.info(`[Resume] Found ${existingResults.length} completed points. Resuming from point ${existingResults.length + 1}/${points.length}.`, 'SCANNER', { scanId });
-        }
+        const captured = new Set(existing.map(r => pointKey(r.lat, r.lng)));
+        const open = points.filter(p => !captured.has(pointKey(p.lat, p.lng)));
+        const runAt = existing.length > 0 ? existing[0].runAt : new Date();
 
-        // Initial fetch of proxy settings
-        const proxySetting = await prisma.globalSetting.findUnique({ where: { key: 'useSystemProxy' } });
-        const useSystemProxy = proxySetting ? proxySetting.value === 'true' : true;
+        await logger.info(
+            existing.length > 0
+                ? `Continuing scan of "${scan.keyword}": ${open.length} of ${points.length} points left`
+                : `Scanning "${scan.keyword}" from ${points.length} points`,
+            'SCANNER', { scanId: scan.id, runId });
+        if (open.length === 0) return true;
 
-        async function launchBrowser(failedProxyId?: string): Promise<Browser> {
-            await logger.debug('Launching browser...', 'SCANNER', { failedProxyId });
+        this.proxies = await ProxyRotation.load();
 
-            // If a proxy failed, disable it and log the event
-            if (failedProxyId) {
-                try {
-                    await prisma.proxy.update({
-                        where: { id: failedProxyId },
-                        data: { status: 'DEAD', enabled: false, lastTestedAt: new Date() }
+        let failuresInRow = 0;
+        let cooldowns = 0;
+        for (const [index, point] of open.entries()) {
+            if (!(await this.isCurrent())) return false;
+
+            const capture = await this.capturePoint(point);
+            if (!(await this.isCurrent())) return false;
+            await this.savePoint(point, runAt, capture);
+
+            if (!capture.error) {
+                failuresInRow = 0;
+                cooldowns = 0;
+            } else {
+                failuresInRow++;
+            }
+
+            const rest = open.slice(index + 1);
+            if (rest.length === 0) break;
+
+            if (failuresInRow >= FAILURES_BEFORE_COOLDOWN) {
+                if (cooldowns >= MAX_COOLDOWNS) {
+                    await logger.warn(`Giving up on the remaining ${rest.length} points of "${scan.keyword}": ${capture.error}`, 'SCANNER', { scanId: scan.id, runId });
+                    await prisma.result.createMany({
+                        data: rest.map(p => ({
+                            scanId: scan.id, runId, runAt, lat: p.lat, lng: p.lng, topResults: '[]',
+                            error: `Not attempted because the points before it failed: ${capture.error}`,
+                        })),
                     });
-                    await logger.warn(`[ProxyCleanup] Proxy ${failedProxyId} marked DEAD and auto-disabled after failure.`, 'SCANNER');
-                } catch { /* proxy may already be deleted */ }
-            }
-
-            const launchOptions: any = { headless: true, ...getElectronLaunchDefaults() };
-
-            if (!useSystemProxy) {
-                // Fetch healthy proxies (ACTIVE or UNTESTED)
-                const availableProxies = await prisma.proxy.findMany({
-                    where: {
-                        enabled: true,
-                        status: { in: ['ACTIVE', 'UNTESTED'] }
-                    }
-                });
-
-                if (availableProxies.length > 0) {
-                    // Prioritize ACTIVE proxies if available, otherwise use UNTESTED
-                    const activeOnes = availableProxies.filter((p: any) => p.status === 'ACTIVE');
-                    const pool = activeOnes.length > 0 ? activeOnes : availableProxies;
-
-                    const p = pool[Math.floor(Math.random() * pool.length)];
-                    currentProxyId = p.id;
-
-                    launchOptions.proxy = {
-                        server: `http://${p.host}:${p.port}`,
-                        username: p.username || undefined,
-                        password: p.password || undefined,
-                    };
+                    break;
                 }
-            }
-
-            try {
-                return await launchChromium(launchOptions);
-            } catch (launchErr: any) {
-                await logger.warn(`Failed to launch browser with proxy ${launchOptions.proxy?.server || 'DIRECT'}: ${launchErr.message}. Retrying without proxy...`, 'SCANNER');
-
-                // Mark the specific proxy as DEAD if it was the cause
-                if (currentProxyId) {
-                    await prisma.proxy.update({
-                        where: { id: currentProxyId },
-                        data: { status: 'DEAD', lastTestedAt: new Date() }
-                    }).catch(() => { });
-                }
-
-                // Fallback to direct connection
-                delete launchOptions.proxy;
-                return await launchChromium(launchOptions);
-            }
-        }
-
-        /**
-         * Create a completely fresh, isolated browser context for a single grid point.
-         * This is CRITICAL for accuracy — prevents Google from personalizing results
-         * based on cookies/history from previous grid points.
-         */
-        async function createFreshContext(b: Browser, lat: number, lng: number): Promise<{ context: BrowserContext; page: Page }> {
-            const { locale, timezoneId } = getRegionalSettings(scan!.centerLat, scan!.centerLng);
-
-            // Randomize viewport slightly to reduce fingerprinting
-            const widthJitter = Math.floor(Math.random() * 100) - 50;
-            const heightJitter = Math.floor(Math.random() * 100) - 50;
-
-            // Rotate User Agents
-            const userAgents = [
-                'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-                'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3 Safari/605.1.15',
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0'
-            ];
-            const randomUA = userAgents[Math.floor(Math.random() * userAgents.length)];
-
-            const ctx = await b.newContext({
-                viewport: { width: 1366 + widthJitter, height: 768 + heightJitter },
-                userAgent: randomUA,
-                locale,
-                timezoneId,
-                // Start with zero state — no cookies, no storage
-                storageState: { cookies: [], origins: [] },
-                extraHTTPHeaders: {
-                    'Accept-Language': 'en-US,en;q=0.9',
-                    'DNT': '1',           // Do Not Track
-                    'Sec-GPC': '1',       // Global Privacy Control
-                    'Upgrade-Insecure-Requests': '1',
-                },
-                // Disable service workers to prevent caching
-                serviceWorkers: 'block',
-                // Permissions: Geolocation is critical
-                permissions: ['geolocation'],
-                geolocation: { latitude: lat, longitude: lng }
-            });
-
-            // Clear all storage as extra safety
-            await ctx.clearCookies();
-
-            const pg = await ctx.newPage();
-
-            // Anti-detection: Add random mouse movements
-            await pg.evaluate(() => {
-                const moveMouse = () => {
-                    const event = new MouseEvent('mousemove', {
-                        'view': window,
-                        'bubbles': true,
-                        'cancelable': true,
-                        'clientX': Math.random() * window.innerWidth,
-                        'clientY': Math.random() * window.innerHeight
-                    });
-                    document.dispatchEvent(event);
-                };
-                setInterval(moveMouse, 3000 + Math.random() * 2000);
-            });
-
-            return { context: ctx, page: pg };
-        }
-
-        browser = await launchBrowser();
-
-        // ═══ CIRCUIT BREAKER ═══
-        // Tracks consecutive failures. If too many in a row, pause to let Google cool down.
-        let consecutiveFailures = 0;
-        const CIRCUIT_BREAKER_THRESHOLD = 5; // 5 consecutive failures = trip
-        const CIRCUIT_BREAKER_PAUSE_MS = 60_000; // 60 second cooldown
-
-        for (const point of remainingPoints) {
-            // Check if scan has been stopped or reset
-            const currentScan = await prisma.scan.findUnique({
-                where: { id: scanId },
-                select: { status: true }
-            });
-
-            // If status is PENDING, it means a NEW process (rerun) has reset this scan.
-            // We must exit the OLD process loop immediately to avoid data corruption.
-            if (!currentScan || currentScan.status === 'STOPPED' || currentScan.status === 'PENDING') {
-                await logger.info(`Scan ${scanId} was stopped or reset. Current status: ${currentScan?.status}. Exiting process ${currentScan ? 'cleanly' : 'due to deletion'}.`, 'SCANNER');
-                break;
-            }
-
-            let results: any[] = [];
-            let success = false;
-            let attempts = 0;
-            const maxAttempts = 3;
-
-            while (!success && attempts < maxAttempts) {
-                attempts++;
-
-                // Check if scan was stopped mid-retry (prevents wasted scrape cycles)
-                if (attempts > 1) {
-                    const midCheck = await prisma.scan.findUnique({
-                        where: { id: scanId },
-                        select: { status: true }
-                    });
-                    if (!midCheck || midCheck.status === 'STOPPED' || midCheck.status === 'PENDING') {
-                        await logger.info(`Scan ${scanId} stopped/reset during retry loop. Aborting point.`, 'SCANNER');
-                        break;
-                    }
-                }
-
-                // Create a FRESH context for each attempt — this is the key accuracy fix.
-                // Each grid point gets a clean browser with no cookies/cache/history.
-                let pointContext: BrowserContext | null = null;
-                let pointPage: Page | null = null;
-                try {
-                    const fresh = await createFreshContext(browser!, point.lat, point.lng);
-                    pointContext = fresh.context;
-                    pointPage = fresh.page;
-
-                    results = await scrapeGMB(pointPage, scan.keyword, point.lat, point.lng);
-                    success = true;
-                    consecutiveFailures = 0; // Reset circuit breaker on success
-
-                    // Validate result count
-                    if (results.length < 20) {
-                        await logger.debug(`[Accuracy] Point ${point.lat},${point.lng}: only ${results.length} results found (expected ~20)`, 'SCANNER');
-                    }
-                } catch (scrapeError: any) {
-                    await logger.warn(`Attempt ${attempts} failed for point ${point.lat},${point.lng}: ${scrapeError.message}`, 'SCANNER');
-                    if (attempts < maxAttempts) {
-                        const isProxyError = scrapeError.message.includes('ERR_PROXY_CONNECTION_FAILED') ||
-                            scrapeError.message.includes('ERR_TUNNEL_CONNECTION_FAILED') ||
-                            scrapeError.message.includes('TIMEOUT');
-
-                        const isBlockError = scrapeError.message.includes('418') ||
-                            scrapeError.message.includes('429') ||
-                            scrapeError.message.includes('captcha') ||
-                            scrapeError.message.includes('unusual traffic');
-
-                        if (isProxyError || isBlockError) {
-                            // Re-launch browser with a different proxy on connection or block errors
-                            if (browser) await browser.close().catch(() => { });
-                            browser = await launchBrowser(currentProxyId || undefined);
-                        }
-
-                        // Exponential backoff between retries (2s, 4s)
-                        const backoffMs = Math.min(2000 * Math.pow(2, attempts - 1), 8000);
-                        await new Promise(resolve => setTimeout(resolve, backoffMs + Math.random() * 1000));
-                    }
-                } finally {
-                    // ALWAYS close the point context to free resources
-                    if (pointContext) await pointContext.close().catch(() => { });
-                }
-            }
-
-            if (!success) {
-                consecutiveFailures++;
-                await logger.warn(`Point capture failed: ${point.lat}, ${point.lng} after max attempts. (consecutive: ${consecutiveFailures})`, 'SCANNER');
-
-                // ═══ CIRCUIT BREAKER TRIP ═══
-                if (consecutiveFailures >= CIRCUIT_BREAKER_THRESHOLD) {
-                    await logger.warn(`[CircuitBreaker] ${consecutiveFailures} consecutive failures — Google may be blocking. Pausing ${CIRCUIT_BREAKER_PAUSE_MS / 1000}s...`, 'SCANNER', { scanId });
-                    // Close and relaunch browser with fresh proxy
-                    if (browser) await browser.close().catch(() => { });
-                    await new Promise(resolve => setTimeout(resolve, CIRCUIT_BREAKER_PAUSE_MS));
-                    browser = await launchBrowser(currentProxyId || undefined);
-                    consecutiveFailures = 0; // Reset after cooldown
-                    await logger.info(`[CircuitBreaker] Cooldown complete. Resuming scan.`, 'SCANNER', { scanId });
-                }
-
-                await prisma.result.create({
-                    data: {
-                        scanId: scan.id,
-                        runId,
-                        runAt,
-                        lat: point.lat,
-                        lng: point.lng,
-                        topResults: JSON.stringify([]),
-                        rank: null,
-                    },
-                });
+                cooldowns++;
+                failuresInRow = 0;
+                await logger.warn(`${FAILURES_BEFORE_COOLDOWN} points failed in a row (${capture.error}). Pausing ${Math.round(scanTiming.cooldownMs / 1000)}s.`, 'SCANNER', { scanId: scan.id });
+                await sleep(scanTiming.cooldownMs, this.signal);
                 continue;
             }
 
-            let rank = null;
-            let targetName = null;
-            let matchMethod = 'none';
-
-            // ── PRIORITY 1: Match by CID (decimal string — most reliable) ──
-            if (scan.placeId) {
-                // Check if scan.placeId is a CID (all digits) or a ChIJ placeId
-                const isCID = /^\d+$/.test(scan.placeId);
-                const isChIJ = scan.placeId.startsWith('ChIJ');
-
-                let match = null;
-
-                if (isCID) {
-                    // Match by CID directly
-                    match = results.find(r => r.cid === scan.placeId);
-                    if (match) matchMethod = 'CID';
-                }
-
-                if (!match && isChIJ) {
-                    // Match by ChIJ Place ID
-                    match = results.find(r => r.placeId === scan.placeId);
-                    if (match) matchMethod = 'PlaceID';
-                }
-
-                if (!match) {
-                    // Cross-check: placeId might be stored as CID, result might have it as placeId or vice versa
-                    match = results.find(r =>
-                        (r.cid && r.cid === scan.placeId) ||
-                        (r.placeId && r.placeId === scan.placeId)
-                    );
-                    if (match) matchMethod = 'CrossID';
-                }
-
-                if (match) {
-                    rank = match.rank;
-                    targetName = match.name;
-                    // Auto-fill business name if not set
-                    if (!scan.businessName) {
-                        await prisma.scan.update({
-                            where: { id: scan.id },
-                            data: { businessName: match.name }
-                        });
-                    }
-                }
-            }
-
-            // ── PRIORITY 2: Strict name matching (only if no ID match) ──
-            if (rank === null && scan.businessName) {
-                const match = results.find(r => businessNamesMatch(scan.businessName!, r.name));
-                if (match) {
-                    rank = match.rank;
-                    targetName = match.name;
-                    matchMethod = 'Name';
-
-                    // If we got a name match, save the CID for future accurate matching
-                    if (match.cid && !scan.placeId) {
-                        await prisma.scan.update({
-                            where: { id: scan.id },
-                            data: { placeId: match.cid }
-                        });
-                        await logger.info(`[Matching] Auto-saved CID ${match.cid} for scan ${scan.id} from name match`, 'SCANNER');
-                    }
-                }
-            }
-
-            if (rank !== null) {
-                await logger.debug(`[Matching] Point ${point.lat},${point.lng}: Rank ${rank} via ${matchMethod} ("${targetName}")`, 'SCANNER');
-            }
-
-            await prisma.result.create({
-                data: {
-                    scanId: scan.id,
-                    runId,
-                    runAt,
-                    lat: point.lat,
-                    lng: point.lng,
-                    topResults: JSON.stringify(results),
-                    rank,
-                    targetName,
-                    placeId: rank ? (results.find(r => r.rank === rank)?.placeId) : null,
-                    cid: rank ? (results.find(r => r.rank === rank)?.cid) : null
-                },
-            });
-            await logger.debug(`Captured point ${point.lat},${point.lng}. Target Rank: ${rank || 'N/A'} (${results.length} results)`, 'SCANNER');
-
-            // Random delay between points
-            await new Promise(resolve => setTimeout(resolve, 2000 + Math.random() * 3000));
+            const [min, max] = scanTiming.pointDelayMs;
+            await sleep(min + Math.random() * (max - min), this.signal);
         }
-
-        // Calculate NEXT RUN if recurring
-        let nextRun = null;
-        if (scan.frequency === 'DAILY') {
-            nextRun = new Date(Date.now() + 24 * 60 * 60 * 1000);
-        } else if (scan.frequency === 'WEEKLY') {
-            nextRun = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-        }
-
-        // Check for rank changes and create alerts
-        if (scan.businessName) {
-            const previousScan = await prisma.scan.findFirst({
-                where: {
-                    keyword: scan.keyword,
-                    businessName: scan.businessName,
-                    status: 'COMPLETED',
-                    id: { not: scanId }
-                },
-                orderBy: { createdAt: 'desc' },
-                include: { results: true }
-            });
-
-            if (previousScan) {
-                const currentResults = await prisma.result.findMany({ where: { scanId } });
-                const currentAvg = currentResults.filter((r: any) => r.rank !== null).reduce((acc: any, r: any) => acc + (r.rank || 21), 0) / (currentResults.filter((r: any) => r.rank !== null).length || 1);
-                const previousAvg = previousScan.results.filter((r: any) => r.rank !== null).reduce((acc: any, r: any) => acc + (r.rank || 21), 0) / (previousScan.results.filter((r: any) => r.rank !== null).length || 1);
-
-                const diff = previousAvg - currentAvg;
-                if (Math.abs(diff) >= 0.5) {
-                    const direction = diff > 0 ? 'improved' : 'dropped';
-                    const alertMsg = `${scan.businessName} rank ${direction} by ${Math.abs(diff).toFixed(1)} points for "${scan.keyword}"`;
-
-                    // Use transaction to ensure both alert and status update succeed together
-                    await prisma.$transaction([
-                        prisma.alert.create({
-                            data: {
-                                type: diff > 0 ? 'RANK_UP' : 'RANK_DOWN',
-                                message: alertMsg,
-                                scanId: scan.id
-                            }
-                        }),
-                        prisma.scan.update({
-                            where: { id: scanId },
-                            data: {
-                                status: 'COMPLETED',
-                                nextRun
-                            }
-                        })
-                    ]);
-
-                    // Dispatch rank change webhook (fire-and-forget)
-                    dispatchWebhook('RANK_CHANGE', {
-                        scanId, keyword: scan.keyword, businessName: scan.businessName,
-                        direction, change: Math.abs(diff).toFixed(1), message: alertMsg, runId
-                    }).catch(() => { });
-                } else {
-                    await prisma.scan.update({
-                        where: { id: scanId },
-                        data: {
-                            status: 'COMPLETED',
-                            nextRun
-                        }
-                    });
-                }
-            } else {
-                await prisma.scan.update({
-                    where: { id: scanId },
-                    data: {
-                        status: 'COMPLETED',
-                        nextRun
-                    }
-                });
-            }
-        } else {
-            await prisma.scan.update({
-                where: { id: scanId },
-                data: {
-                    status: 'COMPLETED',
-                    nextRun
-                }
-            });
-        }
-
-        await logger.info(`Scan sequence completed successfully for "${scan.keyword}"`, 'SCANNER', { scanId });
-
-        // Dispatch webhooks (fire-and-forget, never blocks scan completion)
-        const finalResults = await prisma.result.findMany({ where: { scanId, runId } });
-        const finalAvg = finalResults.filter(r => r.rank !== null).reduce((sum, r) => sum + (r.rank || 20), 0) / (finalResults.length || 1);
-        dispatchWebhook('SCAN_COMPLETE', {
-            scanId, keyword: scan.keyword, businessName: scan.businessName,
-            avgRank: Math.round(finalAvg * 10) / 10, totalPoints: finalResults.length, runId
-        }).catch(() => { });
-    } catch (error) {
-        const errorMsg = error instanceof Error ? error.message : String(error);
-        await logger.error(`Critical failure in scan: ${errorMsg}`, 'SCANNER', {
-            scanId,
-            stack: error instanceof Error ? error.stack : undefined
-        });
-
-        await prisma.scan.update({
-            where: { id: scanId },
-            data: { status: 'FAILED' },
-        }).catch(() => { });
-
-        if (scan) {
-            await prisma.alert.create({
-                data: {
-                    type: 'SCAN_ERROR',
-                    message: `Scan failed for "${scan.keyword}": ${errorMsg}`,
-                    scanId: scanId
-                }
-            }).catch(() => { });
-
-            // Dispatch scan failed webhook (fire-and-forget)
-            dispatchWebhook('SCAN_FAILED', {
-                scanId, keyword: scan.keyword, businessName: scan.businessName,
-                error: errorMsg
-            }).catch(() => { });
-        }
-    } finally {
-        if (browser) await browser.close().catch(() => { });
+        return this.isCurrent();
     }
+
+    /** Read Google's results at one point, with retries. Only fails for good after the last attempt. */
+    private async capturePoint(point: GridPoint): Promise<PointCapture> {
+        let reason = 'Unknown error';
+        let retryDelayMs = scanTiming.retryDelayMs;
+        for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            if (this.signal?.aborted) break;
+            const browser = await this.getBrowser();
+            const proxy = await this.proxies.pick();
+            let context: BrowserContext | null = null;
+            try {
+                const fresh = await this.createFreshContext(browser, point, proxy);
+                context = fresh.context;
+                const results = await this.withinTimeLimit(scrapeGMB(fresh.page, this.scan.keyword, point.lat, point.lng));
+                if (proxy) await this.proxies.succeeded(proxy);
+                return { results, error: null };
+            } catch (error) {
+                if (this.signal?.aborted) break;
+                const kind = classifyScrapeError(error, !!proxy);
+                reason = explainScrapeError(error, !!proxy);
+                await logger.warn(`Attempt ${attempt} of ${MAX_ATTEMPTS} failed at ${point.lat},${point.lng}: ${describeError(error)}`, 'SCANNER', { scanId: this.scan.id, kind });
+                if (proxy) await this.proxies.failed(proxy, kind);
+                // Give a computer that just woke up time to find its network again
+                if (kind === 'offline') retryDelayMs = scanTiming.retryDelayMs * 5;
+                // Asking again from the same address straight after a block only prolongs it
+                if (kind === 'blocked' && !proxy) break;
+            } finally {
+                await context?.close().catch(() => { });
+            }
+            if (attempt < MAX_ATTEMPTS) {
+                await sleep(retryDelayMs * 2 ** (attempt - 1), this.signal);
+            }
+        }
+        return { results: [], error: reason };
+    }
+
+    private async withinTimeLimit<T>(work: Promise<T>): Promise<T> {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const limit = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Timeout: the page stopped responding')), scanTiming.attemptTimeoutMs);
+        });
+        try {
+            return await Promise.race([work, limit]);
+        } finally {
+            clearTimeout(timer);
+            work.catch(() => { }); // the loser of the race rejects once its page is closed
+        }
+    }
+
+    private async getBrowser(): Promise<Browser> {
+        if (!this.browser?.isConnected()) {
+            this.browser = await launchChromium({
+                headless: true,
+                ...getElectronLaunchDefaults(),
+                // Chromium never sends its HTTP/2 request to Google through a proxy that asks
+                // for a password: every page would time out. Over HTTP/1.1 it works.
+                ...(this.proxies.enabled ? { args: ['--disable-http2'] } : {}),
+            });
+            // Stopped while Chromium was starting: the abort handler had nothing to close yet
+            if (this.signal?.aborted) await this.browser.close().catch(() => { });
+        }
+        return this.browser;
+    }
+
+    /**
+     * Create a completely fresh, isolated browser context for a single grid point.
+     * This is CRITICAL for accuracy: it prevents Google from personalizing results
+     * based on cookies/history from previous grid points.
+     */
+    private async createFreshContext(browser: Browser, point: GridPoint, proxy: Proxy | null): Promise<{ context: BrowserContext; page: Page }> {
+        const { locale, timezoneId } = getRegionalSettings(this.scan.centerLat, this.scan.centerLng);
+
+        // Randomize viewport slightly to reduce fingerprinting
+        const widthJitter = Math.floor(Math.random() * 100) - 50;
+        const heightJitter = Math.floor(Math.random() * 100) - 50;
+
+        const options: BrowserContextOptions = {
+            viewport: { width: 1366 + widthJitter, height: 768 + heightJitter },
+            userAgent: desktopUserAgent(browser),
+            locale,
+            timezoneId,
+            // Start with zero state — no cookies, no storage
+            storageState: { cookies: [], origins: [] },
+            extraHTTPHeaders: {
+                'Accept-Language': 'en-US,en;q=0.9',
+                'DNT': '1',           // Do Not Track
+                'Sec-GPC': '1',       // Global Privacy Control
+                'Upgrade-Insecure-Requests': '1',
+            },
+            // Disable service workers to prevent caching
+            serviceWorkers: 'block',
+            // Permissions: Geolocation is critical
+            permissions: ['geolocation'],
+            geolocation: { latitude: point.lat, longitude: point.lng },
+        };
+        if (proxy) {
+            options.proxy = {
+                server: `http://${proxy.host}:${proxy.port}`,
+                username: proxy.username || undefined,
+                password: proxy.password || undefined,
+            };
+        }
+
+        const context = await browser.newContext(options);
+        return { context, page: await context.newPage() };
+    }
+
+    private async savePoint(point: GridPoint, runAt: Date, capture: PointCapture): Promise<void> {
+        const { scan, runId } = this;
+        const base = { scanId: scan.id, runId, runAt, lat: point.lat, lng: point.lng };
+
+        if (capture.error) {
+            await prisma.result.create({ data: { ...base, rank: null, topResults: '[]', error: capture.error } });
+            return;
+        }
+
+        const match = matchTarget(scan, capture.results);
+        await prisma.result.create({
+            data: { ...base, topResults: JSON.stringify(capture.results), ...matchColumns(match?.listing) },
+        });
+        await logger.debug(
+            `Captured ${point.lat},${point.lng}: ${capture.results.length} results, target ${match ? `#${match.listing.rank} "${match.listing.name}" by ${match.method}` : 'not listed'}`,
+            'SCANNER');
+
+        // Scans started from an id alone get their display name from the first match
+        if (match && !scan.businessName) {
+            scan.businessName = match.listing.name;
+            await prisma.scan.updateMany({ where: { id: scan.id, businessName: null }, data: { businessName: match.listing.name } });
+        }
+    }
+
+    // ── Finishing ───────────────────────────────────────────────────────────
+
+    private async finish(): Promise<RunOutcome> {
+        const { scan, runId } = this;
+        if (scan.businessName && !scan.placeId) await this.settleIdentity(scan.businessName);
+
+        const rows = await prisma.result.findMany({ where: { scanId: scan.id, runId }, select: POINT_COLUMNS });
+        const summary = summarizeRun(rows);
+
+        if (summary.captured === 0) {
+            const reasons = rows.map(r => r.error).filter(Boolean);
+            return this.fail(new Error(`None of the ${summary.total} grid points could be read. ${mostCommon(reasons) ?? ''}`.trim()));
+        }
+
+        const comparison = scan.businessName || scan.placeId ? await this.compareWithPreviousRun(rows) : null;
+        const movement = comparison && describeMovement(scan, comparison);
+        const alerts: { type: string; message: string }[] = [];
+        if (movement) alerts.push({ type: movement.type, message: movement.message });
+        if (summary.failed / summary.total >= INCOMPLETE_ALERT_SHARE) {
+            alerts.push({
+                type: 'SCAN_ERROR',
+                message: `Scan for "${scan.keyword}" is incomplete: ${summary.failed} of ${summary.total} points could not be read (${mostCommon(rows.map(r => r.error).filter(Boolean))}). They are left out of the averages.`,
+            });
+        }
+        if (!(await this.close('COMPLETED', alerts))) return this.leave();
+
+        await logger.info(`Scan of "${scan.keyword}" completed: ${describeSummary(summary)}`, 'SCANNER', { scanId: scan.id, runId, ...summary });
+
+        // Webhooks never hold up or fail a scan
+        if (movement && comparison) {
+            void dispatchWebhook('RANK_CHANGE', {
+                scanId: scan.id, keyword: scan.keyword, businessName: scan.businessName,
+                direction: movement.direction, change: Math.abs(comparison.change).toFixed(1), message: movement.message, runId,
+                previousAvgPosition: round1(comparison.previousAvg), currentAvgPosition: round1(comparison.currentAvg),
+                comparedPoints: comparison.points,
+            }).catch(() => { });
+        }
+        void dispatchWebhook('SCAN_COMPLETE', {
+            scanId: scan.id, keyword: scan.keyword, businessName: scan.businessName,
+            avgRank: summary.avgRank, totalPoints: summary.total, runId,
+            capturedPoints: summary.captured, failedPoints: summary.failed,
+            rankedPoints: summary.ranked, top3Points: summary.top3, visibility: summary.visibility,
+        }).catch(() => { });
+        return 'completed';
+    }
+
+    private async fail(error: unknown): Promise<RunOutcome> {
+        const { scan, runId } = this;
+        const reason = describeError(error);
+        await logger.error(`Scan of "${scan.keyword}" failed: ${reason}`, 'SCANNER', {
+            scanId: scan.id, runId, stack: error instanceof Error ? error.stack : undefined,
+        });
+        if (!(await this.close('FAILED', [{ type: 'SCAN_ERROR', message: `Scan failed for "${scan.keyword}": ${reason}` }]))) return this.leave();
+
+        void dispatchWebhook('SCAN_FAILED', {
+            scanId: scan.id, keyword: scan.keyword, businessName: scan.businessName, error: reason, runId,
+        }).catch(() => { });
+        return 'failed';
+    }
+
+    /**
+     * Write the final status together with its alerts, but only while the run still
+     * owns the scan. A stop, delete or rerun that got in first is left untouched.
+     */
+    private async close(status: 'COMPLETED' | 'FAILED', alerts: { type: string; message: string }[]): Promise<boolean> {
+        const { scan, runId } = this;
+        return prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+            const updated = await tx.scan.updateMany({
+                where: { id: scan.id, currentRunId: runId, status: 'RUNNING' },
+                data: { status },
+            });
+            if (updated.count === 0) return false;
+            // Errors of earlier runs are settled. Rank alerts since this run began can only stem
+            // from an earlier finish of the same run, before it was resumed: replace them.
+            const since = runStartedAt(runId);
+            await tx.alert.deleteMany({
+                where: { scanId: scan.id, OR: [{ type: 'SCAN_ERROR' }, ...(since ? [{ createdAt: { gte: since } }] : [])] },
+            });
+            for (const alert of alerts) await tx.alert.create({ data: { ...alert, scanId: scan.id } });
+            return true;
+        });
+    }
+
+    /**
+     * A scan that only knows a name may have matched different listings at different
+     * points. Once the whole grid is in, check whether the name belongs to a single
+     * listing. If so, track that listing by id from now on and correct points where a
+     * merely similar name was picked. Similar names of several businesses are discarded.
+     */
+    private async settleIdentity(businessName: string): Promise<void> {
+        const { scan, runId } = this;
+        const rows = await prisma.result.findMany({
+            where: { scanId: scan.id, runId, error: null },
+            select: { id: true, rank: true, cid: true, topResults: true },
+        });
+        const points = rows.map(row => ({ row, listings: JSON.parse(row.topResults) as ScrapeResult[] }));
+        const verdict = identifyByName(businessName, points.map(p => p.listings));
+
+        if (verdict.listings > 1) {
+            await logger.warn(
+                `[Matching] ${verdict.listings} different listings are called "${businessName}". Each point shows the best ranked one. Pick the exact business from the search to track a single location.`,
+                'SCANNER', { scanId: scan.id, runId });
+        }
+        const nameless = verdict.listings === 0 && verdict.similar > 1;
+        if (nameless) {
+            await logger.warn(
+                `[Matching] No listing is called "${businessName}", only ${verdict.similar} similar names were found. None of them is counted as yours. Pick the exact business from the search.`,
+                'SCANNER', { scanId: scan.id, runId });
+        }
+        if (!verdict.id && !nameless) return;
+
+        for (const { row, listings } of points) {
+            const match = verdict.id ? matchTarget({ businessName, placeId: verdict.id }, listings) : null;
+            const columns = matchColumns(match?.listing);
+            if (columns.rank !== row.rank || columns.cid !== row.cid) {
+                await prisma.result.update({ where: { id: row.id }, data: columns });
+            }
+        }
+        if (!verdict.id) return;
+
+        const saved = await prisma.scan.updateMany({
+            where: { id: scan.id, currentRunId: runId, placeId: null },
+            data: { placeId: verdict.id },
+        });
+        if (saved.count > 0) {
+            scan.placeId = verdict.id;
+            await logger.info(`[Matching] "${businessName}" is a single listing on Google Maps (id ${verdict.id}); tracking it by id from now on.`, 'SCANNER', { scanId: scan.id });
+        }
+    }
+
+    /** Compare with the latest earlier run of this scan that covered at least half of the same points. */
+    private async compareWithPreviousRun(rows: PointColumns[]): Promise<RunComparison | null> {
+        const { scan, runId } = this;
+        const runs = await prisma.result.groupBy({
+            by: ['runId'],
+            where: { scanId: scan.id, OR: [{ runId: null }, { runId: { not: runId } }] },
+            _max: { capturedAt: true },
+            orderBy: { _max: { capturedAt: 'desc' } },
+            take: 5,
+        });
+        for (const run of runs) {
+            const previous = await prisma.result.findMany({
+                // Empty result lists of older versions were failed captures, and nobody ranks in a real one
+                where: { scanId: scan.id, runId: run.runId, topResults: { not: '[]' } },
+                select: POINT_COLUMNS,
+            });
+            const comparison = compareRuns(previous, rows);
+            if (comparison && comparison.points * 2 >= rows.length) return comparison;
+        }
+        return null;
+    }
+}
+
+const POINT_COLUMNS = { lat: true, lng: true, rank: true, error: true, capturedAt: true } as const;
+type PointColumns = Prisma.ResultGetPayload<{ select: typeof POINT_COLUMNS }>;
+
+const round1 = (value: number) => Math.round(value * 10) / 10;
+
+function mostCommon(values: (string | null)[]): string | null {
+    const counts = new Map<string, number>();
+    for (const value of values) if (value) counts.set(value, (counts.get(value) ?? 0) + 1);
+    return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+}
+
+function matchColumns(listing: ScrapeResult | undefined) {
+    if (!listing) return { rank: null, targetName: null, placeId: null, cid: null };
+    const ids = listingIds(listing);
+    return { rank: listing.rank, targetName: listing.name, placeId: ids.placeId ?? null, cid: ids.cid ?? null };
+}
+
+function describeSummary(summary: RunSummary): string {
+    const parts = [`${summary.captured} of ${summary.total} points captured`];
+    if (summary.ranked > 0) parts.push(`listed at ${summary.ranked}, average position ${summary.avgRank}`);
+    return parts.join(', ');
+}
+
+/** Turn a comparison into an alert, or null when the change is too small to matter. */
+function describeMovement(scan: Scan, c: RunComparison) {
+    if (Math.abs(c.change) < ALERT_THRESHOLD) return null;
+    const improved = c.change > 0;
+    const who = scan.businessName || 'Your business';
+    const visible = `Listed at ${c.currentRanked} of ${c.points} points (before: ${c.previousRanked}).`;
+
+    let message = `${who} rank ${improved ? 'improved' : 'dropped'} by ${Math.abs(c.change).toFixed(1)} positions on average for "${scan.keyword}". ${visible}`;
+    if (c.currentRanked === 0) message = `${who} no longer appears in the top results for "${scan.keyword}" at any of ${c.points} points (before: ${c.previousRanked}).`;
+    else if (c.previousRanked === 0) message = `${who} now appears in the results for "${scan.keyword}" at ${c.currentRanked} of ${c.points} points (before: none).`;
+
+    return { type: improved ? 'RANK_UP' : 'RANK_DOWN', direction: improved ? 'improved' : 'dropped', message };
+}
+
+/**
+ * Run a scan that is waiting (status PENDING). If its current run already has
+ * points, only the missing and failed ones are searched. Aborting the signal
+ * interrupts the run at once; the caller sets the status that explains why.
+ */
+export async function runScan(scanId: string, signal?: AbortSignal): Promise<RunOutcome> {
+    const scan = await prisma.scan.findUnique({ where: { id: scanId } });
+    if (!scan || scan.status !== 'PENDING') return 'skipped';
+
+    const runId = scan.currentRunId || createRunId();
+    const claimed = await prisma.scan.updateMany({
+        where: { id: scanId, status: 'PENDING', currentRunId: scan.currentRunId },
+        data: { status: 'RUNNING', currentRunId: runId },
+    });
+    if (claimed.count === 0) return 'skipped';
+
+    return new ScanRun({ ...scan, status: 'RUNNING', currentRunId: runId }, runId, signal).execute();
 }

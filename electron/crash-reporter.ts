@@ -8,10 +8,11 @@
  * and submit via their own GitHub account. No tokens, no servers.
  */
 
-import { app, dialog, shell } from 'electron';
+import { app, BrowserWindow, dialog, shell } from 'electron';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
+import { sanitizePaths, tailWithoutServerOutput } from './crash-text';
 
 const CRASH_DIR = path.join(app.getPath('userData'), 'crash-reports');
 const GITHUB_ISSUES_URL = 'https://github.com/danishfareed/Google-Maps-SERP/issues/new';
@@ -19,6 +20,9 @@ const GITHUB_ISSUES_URL = 'https://github.com/danishfareed/Google-Maps-SERP/issu
 // Max lines to include in the report to keep the GitHub URL manageable
 const MAX_STACK_LINES = 20;
 const MAX_LOG_LINES = 25;
+
+/** Conditions of the user's network, not faults of the app. */
+const NETWORK_ERROR = /net::ERR_|ENOTFOUND|ECONNRE|ECONNABORTED|ETIMEDOUT|ENETUNREACH|EAI_AGAIN|socket hang up/;
 
 interface CrashReport {
   timestamp: string;
@@ -42,9 +46,10 @@ interface CrashReport {
  */
 export function writeCrashReport(error: Error | string, logFile: string): void {
   try {
-    fs.mkdirSync(CRASH_DIR, { recursive: true });
-
     const errorMsg = typeof error === 'string' ? error : (error.message ?? String(error));
+    if (NETWORK_ERROR.test(errorMsg)) return;
+
+    fs.mkdirSync(CRASH_DIR, { recursive: true });
     const rawStack = typeof error === 'object' && error.stack ? error.stack : '';
 
     const stack = sanitizePaths(
@@ -54,10 +59,7 @@ export function writeCrashReport(error: Error | string, logFile: string): void {
     let logTail = '';
     try {
       if (fs.existsSync(logFile)) {
-        const lines = fs.readFileSync(logFile, 'utf-8').split('\n');
-        logTail = sanitizePaths(
-          lines.filter(l => l.trim()).slice(-MAX_LOG_LINES).join('\n')
-        );
+        logTail = sanitizePaths(tailWithoutServerOutput(fs.readFileSync(logFile, 'utf-8'), MAX_LOG_LINES));
       }
     } catch { /* best effort */ }
 
@@ -87,7 +89,7 @@ export function writeCrashReport(error: Error | string, logFile: string): void {
  * If a crash report exists from the previous session, shows a dialog asking
  * the user to report it. Opens a pre-filled GitHub issue URL if they agree.
  */
-export function checkAndReportPreviousCrash(): void {
+export async function checkAndReportPreviousCrash(win: BrowserWindow): Promise<void> {
   try {
     if (!fs.existsSync(CRASH_DIR)) return;
 
@@ -118,7 +120,7 @@ export function checkAndReportPreviousCrash(): void {
     const count = files.length;
     const countMsg = count > 1 ? ` (${count} crashes detected)` : '';
 
-    const choice = dialog.showMessageBoxSync({
+    const { response } = await dialog.showMessageBox(win, {
       type: 'warning',
       title: 'GBP Rank Tracker Crashed',
       message: `The app crashed during the previous session${countMsg}`,
@@ -126,15 +128,15 @@ export function checkAndReportPreviousCrash(): void {
         `Error: ${report.error}\n\n` +
         `Would you like to report this to the developer? Clicking "Report" will open a ` +
         `pre-filled GitHub issue in your browser. You can review everything before submitting.\n\n` +
-        `No personal data (keywords, business names, rankings) is included — only the ` +
-        `error message, stack trace, and app version.`,
+        `The report holds the error, the app and system version and the app's own log. ` +
+        `Keywords, business names and rankings are left out.`,
       buttons: ['Report on GitHub', 'Dismiss'],
       defaultId: 0,
       cancelId: 1,
     });
 
-    if (choice === 0) {
-      shell.openExternal(buildGitHubIssueUrl(report));
+    if (response === 0) {
+      await shell.openExternal(buildGitHubIssueUrl(report));
     }
   } catch { /* best effort */ }
 }
@@ -143,32 +145,6 @@ export function checkAndReportPreviousCrash(): void {
 
 function safeGetVersion(): string {
   try { return app.getVersion(); } catch { return 'unknown'; }
-}
-
-/**
- * Strip home directory, userData path, and Windows/Unix username patterns
- * so the crash report cannot identify the user's system username.
- */
-function sanitizePaths(text: string): string {
-  let result = text;
-
-  // Replace home directory
-  const home = os.homedir();
-  if (home) result = result.split(home).join('<home>');
-
-  // Replace userData path
-  try {
-    const userData = app.getPath('userData');
-    if (userData) result = result.split(userData).join('<userData>');
-  } catch { /* app may not be ready */ }
-
-  // Replace remaining Windows-style user paths: C:\Users\anything
-  result = result.replace(/[A-Z]:\\Users\\[^\\]+/gi, '<home>');
-
-  // Replace remaining Unix-style user paths: /home/anything or /Users/anything
-  result = result.replace(/\/(home|Users)\/[^\s/]+/g, '<home>');
-
-  return result;
 }
 
 function buildGitHubIssueUrl(report: CrashReport): string {

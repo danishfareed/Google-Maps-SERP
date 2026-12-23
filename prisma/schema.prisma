@@ -147,7 +147,7 @@ model ReviewAnalysis {
   placeId       String?
   totalReviews  Int      @default(0)
   averageRating Float    @default(0)
-  analysisData  String?  // Full JSON blob of 100+ metrics
+  analysisData  String?  // Full report as JSON
   status        String   @default("PENDING") // PENDING, SCRAPING, ANALYZING, COMPLETED, FAILED
   error         String?
   currentRunId  String?  // ID of the current/latest run (for history)

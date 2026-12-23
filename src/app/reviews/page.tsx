@@ -1,21 +1,30 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import {
-    MessageSquareText, Plus, Search, Star, Clock, AlertTriangle,
-    CheckCircle, Trash2, ExternalLink, Loader2, MapPin, Building2, X, ChevronDown, ChevronUp, RefreshCw
+    AlertTriangle, Building2, CheckCircle, Clock, ExternalLink, Loader2, MapPin, MessageSquareText, RefreshCw, Search, Star, Trash2
 } from 'lucide-react';
+import { ProgressTerminal } from '@/components/reviews/ProgressTerminal';
+import { useReviewJob } from '@/components/reviews/useReviewJob';
+import { Notice } from '@/components/scans/Notice';
+import { usePolling } from '@/components/scans/usePolling';
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/Dialog';
+import { countReviews } from '@/lib/reviewReport';
 
 interface ReviewAnalysisSummary {
     id: string;
     businessName: string;
     businessUrl: string;
+    placeId: string | null;
     totalReviews: number;
     averageRating: number;
     status: string;
-    error?: string;
+    error: string | null;
     createdAt: string;
+    lastRunAt: string;
+    collectedReviews: number;
+    runCount: number;
 }
 
 interface BusinessPreview {
@@ -27,479 +36,258 @@ interface BusinessPreview {
     category?: string;
 }
 
-export default function ReviewsPage() {
-    const [analyses, setAnalyses] = useState<ReviewAnalysisSummary[]>([]);
-    const [loading, setLoading] = useState(true);
-    const [url, setUrl] = useState('');
-    const [previewing, setPreviewing] = useState(false);
-    const [preview, setPreview] = useState<BusinessPreview | null>(null);
-    const [previewUrl, setPreviewUrl] = useState('');
-    const [submitting, setSubmitting] = useState(false);
-    const [error, setError] = useState('');
-    const [logs, setLogs] = useState<{ msg: string; type: 'info' | 'error' | 'success' }[]>([]);
-    const [showTerminal, setShowTerminal] = useState(false);
-    const [terminalCollapsed, setTerminalCollapsed] = useState(false);
+const RUNNING = ['PENDING', 'SCRAPING', 'ANALYZING'];
 
-    useEffect(() => {
-        fetchAnalyses();
-        const interval = setInterval(fetchAnalyses, 5000);
-        return () => clearInterval(interval);
+export default function ReviewsPage() {
+    const [analyses, setAnalyses] = useState<ReviewAnalysisSummary[] | null>(null);
+    const [listError, setListError] = useState('');
+    const [actionError, setActionError] = useState('');
+    const [url, setUrl] = useState('');
+    const [lookingUp, setLookingUp] = useState(false);
+    const [lookupError, setLookupError] = useState('');
+    const [candidate, setCandidate] = useState<{ url: string; business: BusinessPreview } | null>(null);
+    const [deleting, setDeleting] = useState<string | null>(null);
+    const job = useReviewJob();
+
+    const loadAnalyses = useCallback(async () => {
+        try {
+            const response = await fetch('/api/reviews');
+            const body = await response.json();
+            if (!response.ok || !Array.isArray(body)) throw new Error(body?.error);
+            setAnalyses(body);
+            setListError('');
+        } catch (error: any) {
+            setListError(error.message || 'The analyses could not be loaded.');
+        }
     }, []);
 
-    // Auto-scroll terminal
-    useEffect(() => {
-        const el = document.getElementById('terminal-end');
-        if (el) el.scrollIntoView({ behavior: 'smooth' });
-    }, [logs]);
+    useEffect(() => { loadAnalyses(); }, [loadAnalyses]);
+    const active = job.running || Boolean(analyses?.some(a => RUNNING.includes(a.status)));
+    usePolling(loadAnalyses, 4000, active || Boolean(listError));
 
-    async function fetchAnalyses() {
+    async function lookUp() {
+        const link = url.trim();
+        if (!link || lookingUp) return;
+        setLookingUp(true);
+        setLookupError('');
         try {
-            const res = await fetch('/api/reviews');
-            const data = await res.json();
-            setAnalyses(Array.isArray(data) ? data : []);
-        } catch { /* ignore */ } finally {
-            setLoading(false);
-        }
-    }
-
-    async function previewBusiness() {
-        if (!url.trim()) return;
-        setPreviewing(true);
-        setError('');
-        setPreview(null);
-
-        try {
-            const res = await fetch('/api/reviews/preview', {
+            const response = await fetch('/api/reviews/preview', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ url: url.trim() }),
+                body: JSON.stringify({ url: link }),
             });
-
-            const data = await res.json();
-
-            if (!res.ok) {
-                throw new Error(data.error || 'Failed to preview business');
-            }
-
-            if (!data.name || data.name === 'Unknown Business') {
-                throw new Error('Could not find a business at this URL. Please check the link and try again.');
-            }
-
-            setPreview(data);
-            setPreviewUrl(url.trim());
-        } catch (err: any) {
-            setError(err.message);
+            const body = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(body.error || 'The business could not be looked up.');
+            if (!body.name || body.name === 'Unknown Business') throw new Error('No business was found at this link. Open the business in Google Maps and copy its link.');
+            setCandidate({ url: link, business: body });
+        } catch (error: any) {
+            setLookupError(error instanceof TypeError ? 'The app could not be reached. Check that it is still running.' : error.message);
         } finally {
-            setPreviewing(false);
+            setLookingUp(false);
         }
     }
 
-    async function confirmAndStartAnalysis() {
-        if (!preview || !previewUrl) return;
-        setSubmitting(true);
-        setError('');
-        setLogs([]);
-        setShowTerminal(true);
-        setTerminalCollapsed(false);
+    async function run(path: string, body?: object) {
+        setActionError('');
+        const outcome = job.start(path, body);
+        // The new row or status exists as soon as the run has started
+        setTimeout(loadAnalyses, 800);
+        await outcome;
+        await loadAnalyses();
+    }
 
-        // Close the modal immediately — terminal takes over
-        const savedUrl = previewUrl;
-        const savedPreview = { ...preview };
-        setPreview(null);
-        setPreviewUrl('');
+    function startAnalysis() {
+        if (!candidate) return;
+        const { url: link, business } = candidate;
+        setCandidate(null);
         setUrl('');
+        run('/api/reviews', {
+            url: link, businessName: business.name, totalReviews: business.totalReviews, averageRating: business.averageRating, placeId: business.placeId,
+        });
+    }
 
+    function rerun(analysis: { id: string; businessName: string }) {
+        if (confirm(`Collect the reviews of "${analysis.businessName}" again? Earlier runs stay available.`)) run(`/api/reviews/${analysis.id}/rerun`);
+    }
+
+    async function remove(analysis: ReviewAnalysisSummary) {
+        const warning = RUNNING.includes(analysis.status) ? 'It is still running and will be stopped.' : 'All of its runs will be deleted.';
+        if (!confirm(`Delete the analysis of "${analysis.businessName}"? ${warning} This cannot be undone.`)) return;
+        setDeleting(analysis.id);
+        setActionError('');
         try {
-            const res = await fetch('/api/reviews', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    url: savedUrl,
-                    businessName: savedPreview.name,
-                    totalReviews: savedPreview.totalReviews,
-                    averageRating: savedPreview.averageRating,
-                    placeId: savedPreview.placeId,
-                }),
-            });
-
-            if (!res.body) throw new Error('No response body');
-
-            const reader = res.body.getReader();
-            const decoder = new TextDecoder();
-
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-
-                const chunk = decoder.decode(value);
-                const lines = chunk.split('\n\n');
-
-                for (const line of lines) {
-                    if (line.startsWith('data: ')) {
-                        try {
-                            const data = JSON.parse(line.slice(6));
-                            if (data.msg) {
-                                setLogs(prev => [...prev, { msg: data.msg, type: data.type }]);
-                            }
-                            if (data.type === 'complete') {
-                                // Analysis done
-                            }
-                        } catch { /* ignore parse errors */ }
-                    }
-                }
-            }
-
-            setSubmitting(false);
-
-            // Keep terminal open for a moment to show success, then refresh list
-            setTimeout(() => {
-                setShowTerminal(false);
-                fetchAnalyses();
-            }, 2000);
-
-        } catch (err: any) {
-            setError(err.message);
-            setLogs(prev => [...prev, { msg: `Error: ${err.message}`, type: 'error' }]);
-            setSubmitting(false);
+            const response = await fetch(`/api/reviews/${analysis.id}`, { method: 'DELETE' });
+            if (!response.ok && response.status !== 404) throw new Error();
+        } catch {
+            setActionError(`"${analysis.businessName}" could not be deleted. Please try again.`);
         }
+        await loadAnalyses();
+        setDeleting(null);
     }
 
-    async function deleteAnalysis(id: string) {
-        if (!confirm('Delete this analysis?')) return;
-        await fetch(`/api/reviews/${id}`, { method: 'DELETE' });
-        fetchAnalyses();
-    }
-
-    async function rerunAnalysis(id: string, businessName: string) {
-        if (!confirm(`Rerun analysis for "${businessName}"? This will scrape fresh reviews.`)) return;
-        setSubmitting(true);
-        setLogs([]);
-        setShowTerminal(true);
-        setTerminalCollapsed(false);
-
-        try {
-            const res = await fetch(`/api/reviews/${id}/rerun`, { method: 'POST' });
-            if (!res.body) throw new Error('No response body');
-
-            const reader = res.body.getReader();
-            const decoder = new TextDecoder();
-
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                const chunk = decoder.decode(value);
-                const lines = chunk.split('\n\n');
-                for (const line of lines) {
-                    if (line.startsWith('data: ')) {
-                        try {
-                            const data = JSON.parse(line.slice(6));
-                            if (data.msg) {
-                                setLogs(prev => [...prev, { msg: data.msg, type: data.type }]);
-                            }
-                        } catch { /* ignore */ }
-                    }
-                }
-            }
-
-            setSubmitting(false);
-            setTimeout(() => {
-                setShowTerminal(false);
-                fetchAnalyses();
-            }, 2000);
-        } catch (err: any) {
-            setLogs(prev => [...prev, { msg: `Error: ${err.message}`, type: 'error' }]);
-            setSubmitting(false);
-        }
-    }
-
-    const statusIcon = (status: string) => {
-        switch (status) {
-            case 'SCRAPING': return <Loader2 className="w-4 h-4 text-amber-500 animate-spin" />;
-            case 'ANALYZING': return <Loader2 className="w-4 h-4 text-blue-500 animate-spin" />;
-            case 'COMPLETED': return <CheckCircle className="w-4 h-4 text-emerald-500" />;
-            case 'FAILED': return <AlertTriangle className="w-4 h-4 text-red-500" />;
-            default: return <Clock className="w-4 h-4 text-gray-400" />;
-        }
-    };
-
-    const statusLabel = (status: string) => {
-        switch (status) {
-            case 'SCRAPING': return 'Scraping Reviews...';
-            case 'ANALYZING': return 'Analyzing...';
-            case 'COMPLETED': return 'Completed';
-            case 'FAILED': return 'Failed';
-            default: return 'Pending';
-        }
-    };
+    const existing = candidate && analyses?.find(a => a.businessUrl === candidate.url
+        || (candidate.business.placeId && a.placeId === candidate.business.placeId));
 
     return (
         <div className="space-y-8">
-            {/* Header */}
             <div>
                 <h1 className="text-2xl font-bold text-gray-900 flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-500 to-purple-600 flex items-center justify-center shadow-lg shadow-violet-200">
+                    <span className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-500 to-purple-600 flex items-center justify-center shadow-lg shadow-violet-200 shrink-0">
                         <MessageSquareText className="w-5 h-5 text-white" />
-                    </div>
+                    </span>
                     Review Intelligence
                 </h1>
-                <p className="text-gray-500 mt-1 text-sm">Deep analysis of Google reviews across 100+ data points</p>
+                <p className="text-gray-500 mt-1 text-sm">Ratings, sentiment, topics, owner replies and suspicious reviews of any Google business profile</p>
             </div>
 
-            {/* URL Input */}
-            <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-6">
-                <h2 className="text-sm font-semibold text-gray-900 mb-3">Analyze a Business</h2>
-                <p className="text-xs text-gray-500 mb-4">
-                    Paste a Google Maps business URL to preview and confirm the business before starting analysis.
-                </p>
-                <div className="flex gap-3">
+            <form onSubmit={e => { e.preventDefault(); lookUp(); }} className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 sm:p-6">
+                <label htmlFor="business-url" className="block text-sm font-semibold text-gray-900 mb-1">Analyze a business</label>
+                <p className="text-xs text-gray-500 mb-4">Paste the link of a business from Google Maps. You can check that it is the right one before the analysis starts.</p>
+                <div className="flex flex-col sm:flex-row gap-3">
                     <div className="flex-1 relative">
-                        <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-gray-400" />
+                        <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
                         <input
+                            id="business-url"
                             type="text"
+                            inputMode="url"
                             value={url}
-                            onChange={(e) => setUrl(e.target.value)}
-                            onKeyDown={(e) => e.key === 'Enter' && previewBusiness()}
+                            onChange={e => { setUrl(e.target.value); setLookupError(''); }}
                             placeholder="https://www.google.com/maps/place/..."
                             className="w-full pl-10 pr-4 py-3 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-violet-500 focus:border-transparent bg-gray-50"
-                            disabled={previewing}
+                            disabled={lookingUp}
                         />
                     </div>
                     <button
-                        onClick={previewBusiness}
-                        disabled={previewing || !url.trim()}
-                        className="px-6 py-3 bg-gradient-to-r from-violet-600 to-purple-600 text-white rounded-xl text-sm font-semibold hover:from-violet-700 hover:to-purple-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 shadow-sm shadow-violet-200 transition-all"
+                        type="submit"
+                        disabled={lookingUp || !url.trim()}
+                        className="px-6 py-3 bg-violet-600 text-white rounded-xl text-sm font-semibold hover:bg-violet-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 transition-colors"
                     >
-                        {previewing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
-                        {previewing ? 'Looking up...' : 'Look Up'}
+                        {lookingUp ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                        {lookingUp ? 'Looking up...' : 'Look Up'}
                     </button>
                 </div>
-                {error && <p className="text-red-500 text-xs mt-2">{error}</p>}
-            </div>
+                {lookupError && <p role="alert" className="text-red-600 text-xs mt-2">{lookupError}</p>}
+            </form>
 
-            {/* ===== CONFIRMATION MODAL ===== */}
-            {preview && (
-                <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-                    <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full overflow-hidden">
-                        {/* Header */}
-                        <div className="bg-gradient-to-r from-violet-600 to-purple-600 p-5 text-white flex items-center justify-between">
-                            <div>
-                                <h3 className="text-lg font-bold">Confirm Business</h3>
-                                <p className="text-violet-200 text-xs">Is this the right business?</p>
+            <Dialog open={candidate !== null} onOpenChange={open => { if (!open) setCandidate(null); }}>
+                {candidate && (
+                    <DialogContent className="w-[calc(100vw-2rem)] rounded-2xl" aria-describedby="confirm-business">
+                        <DialogTitle>Is this the right business?</DialogTitle>
+                        <div className="flex items-start gap-4">
+                            <div className="w-12 h-12 rounded-xl bg-violet-100 flex items-center justify-center shrink-0"><Building2 className="w-6 h-6 text-violet-600" /></div>
+                            <div className="min-w-0">
+                                <p dir="auto" className="text-base font-bold text-gray-900 break-words">{candidate.business.name}</p>
+                                {candidate.business.category && <p className="text-xs text-gray-500 mt-0.5">{candidate.business.category}</p>}
+                                {candidate.business.address && <p className="flex items-start gap-1 text-xs text-gray-500 mt-1"><MapPin className="w-3 h-3 mt-0.5 shrink-0" /> {candidate.business.address}</p>}
                             </div>
+                        </div>
+                        <div className="grid grid-cols-2 gap-3 text-center">
+                            <div className="bg-amber-50 rounded-xl p-3">
+                                <p className="text-xl font-bold text-amber-700">{candidate.business.averageRating > 0 ? `${candidate.business.averageRating.toFixed(1)} ★` : 'N/A'}</p>
+                                <p className="text-xs text-amber-700">Average rating</p>
+                            </div>
+                            <div className="bg-violet-50 rounded-xl p-3">
+                                <p className="text-xl font-bold text-violet-700">{candidate.business.totalReviews > 0 ? candidate.business.totalReviews.toLocaleString() : 'N/A'}</p>
+                                <p className="text-xs text-violet-700">Reviews on Google</p>
+                            </div>
+                        </div>
+                        <DialogDescription id="confirm-business" className="text-xs">
+                            Collecting several hundred reviews takes a few minutes. It goes on when you leave this page, but not when you quit the app.
+                        </DialogDescription>
+                        {existing && (
+                            <Notice tone="info">
+                                You already have an analysis of this business. <Link href={`/reviews/${existing.id}`} className="font-semibold underline">Open it</Link> and use Rerun to keep all runs in one place.
+                            </Notice>
+                        )}
+                        <div className="flex gap-3">
+                            <button onClick={() => setCandidate(null)} className="flex-1 px-4 py-2.5 border border-gray-200 text-gray-700 rounded-xl text-sm font-semibold hover:bg-gray-50 transition-colors">Cancel</button>
                             <button
-                                onClick={() => { setPreview(null); setPreviewUrl(''); }}
-                                className="p-1 hover:bg-white/20 rounded-lg transition-colors"
+                                onClick={startAnalysis}
+                                disabled={job.running}
+                                className="flex-1 px-4 py-2.5 bg-violet-600 text-white rounded-xl text-sm font-semibold hover:bg-violet-700 disabled:opacity-50 flex items-center justify-center gap-2 transition-colors"
                             >
-                                <X className="w-5 h-5" />
+                                <CheckCircle className="w-4 h-4" /> Start analysis
                             </button>
                         </div>
-
-                        {/* Business Card */}
-                        <div className="p-6 space-y-4">
-                            <div className="flex items-start gap-4">
-                                <div className="w-14 h-14 rounded-xl bg-violet-100 flex items-center justify-center shrink-0">
-                                    <Building2 className="w-7 h-7 text-violet-600" />
-                                </div>
-                                <div className="flex-1 min-w-0">
-                                    <h4 className="text-lg font-bold text-gray-900">{preview.name}</h4>
-                                    {preview.category && (
-                                        <p className="text-xs text-gray-500 mt-0.5">{preview.category}</p>
-                                    )}
-                                    {preview.address && (
-                                        <p className="flex items-center gap-1 text-xs text-gray-500 mt-1">
-                                            <MapPin className="w-3 h-3" /> {preview.address}
-                                        </p>
-                                    )}
-                                </div>
-                            </div>
-
-                            {/* Stats */}
-                            <div className="grid grid-cols-3 gap-3">
-                                <div className="bg-amber-50 rounded-xl p-3 text-center">
-                                    <div className="flex items-center justify-center gap-1">
-                                        <Star className="w-4 h-4 text-amber-400 fill-amber-400" />
-                                        <span className="text-xl font-bold text-amber-700">{preview.averageRating}</span>
-                                    </div>
-                                    <p className="text-[10px] text-amber-600 mt-0.5">Avg Rating</p>
-                                </div>
-                                <div className="bg-violet-50 rounded-xl p-3 text-center">
-                                    <span className="text-xl font-bold text-violet-700">{preview.totalReviews.toLocaleString()}</span>
-                                    <p className="text-[10px] text-violet-600 mt-0.5">Total Reviews</p>
-                                </div>
-                                <div className="bg-blue-50 rounded-xl p-3 text-center">
-                                    <span className="text-xl font-bold text-blue-700">103</span>
-                                    <p className="text-[10px] text-blue-600 mt-0.5">Metrics</p>
-                                </div>
-                            </div>
-
-                            {/* Estimate */}
-                            <div className="bg-gray-50 rounded-xl p-3 text-xs text-gray-600 flex items-center gap-2">
-                                <Clock className="w-4 h-4 text-gray-400 shrink-0" />
-                                <span>
-                                    Estimated time: ~{Math.max(1, Math.ceil(preview.totalReviews / 50))} min
-                                    {preview.totalReviews > 200 ? ' (large business — the scraper will load all reviews)' : ''}
-                                </span>
-                            </div>
-
-                            {/* Actions */}
-                            <div className="flex gap-3 pt-2">
-                                <button
-                                    onClick={() => { setPreview(null); setPreviewUrl(''); }}
-                                    className="flex-1 px-4 py-3 border border-gray-200 text-gray-600 rounded-xl text-sm font-semibold hover:bg-gray-50 transition-colors"
-                                >
-                                    Cancel
-                                </button>
-                                <button
-                                    onClick={confirmAndStartAnalysis}
-                                    disabled={submitting}
-                                    className="flex-1 px-4 py-3 bg-gradient-to-r from-violet-600 to-purple-600 text-white rounded-xl text-sm font-semibold hover:from-violet-700 hover:to-purple-700 disabled:opacity-50 flex items-center justify-center gap-2 shadow-sm shadow-violet-200 transition-all"
-                                >
-                                    {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle className="w-4 h-4" />}
-                                    {submitting ? 'Starting...' : 'Start Full Analysis'}
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            )}
-
-            {/* Analyses List */}
-            <div>
-                <h2 className="text-sm font-semibold text-gray-900 mb-4">Analysis History</h2>
-
-                {loading ? (
-                    <div className="flex items-center justify-center py-12 text-gray-400">
-                        <Loader2 className="w-6 h-6 animate-spin mr-2" /> Loading...
-                    </div>
-                ) : analyses.length === 0 ? (
-                    <div className="text-center py-16 bg-white rounded-2xl border border-gray-100">
-                        <MessageSquareText className="w-12 h-12 text-gray-300 mx-auto mb-3" />
-                        <p className="text-gray-500 text-sm">No analyses yet. Paste a Google Maps URL above to get started.</p>
-                    </div>
-                ) : (
-                    <div className="space-y-3">
-                        {analyses.map((a) => (
-                            <div key={a.id} className="bg-white rounded-xl border border-gray-100 shadow-sm p-4 hover:shadow-md transition-shadow">
-                                <div className="flex items-center justify-between">
-                                    <div className="flex items-center gap-4 flex-1 min-w-0">
-                                        {/* Status */}
-                                        <div className="flex items-center gap-2 min-w-[140px]">
-                                            {statusIcon(a.status)}
-                                            <span className="text-xs font-medium text-gray-600">{statusLabel(a.status)}</span>
-                                        </div>
-
-                                        {/* Business info */}
-                                        <div className="flex-1 min-w-0">
-                                            <h3 className="text-sm font-semibold text-gray-900 truncate">{a.businessName}</h3>
-                                            <div className="flex items-center gap-3 text-xs text-gray-500 mt-0.5">
-                                                {a.status === 'COMPLETED' && (
-                                                    <>
-                                                        <span className="flex items-center gap-1">
-                                                            <Star className="w-3 h-3 text-amber-400 fill-amber-400" />
-                                                            {a.averageRating.toFixed(1)}
-                                                        </span>
-                                                        <span>{a.totalReviews} reviews</span>
-                                                    </>
-                                                )}
-                                                <span>{new Date(a.createdAt).toLocaleDateString()}</span>
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {/* Actions */}
-                                    <div className="flex items-center gap-2">
-                                        {a.status === 'COMPLETED' && (
-                                            <>
-                                                <Link href={`/reviews/${a.id}`}>
-                                                    <button className="px-4 py-2 bg-violet-50 text-violet-600 rounded-lg text-xs font-semibold hover:bg-violet-100 transition-colors flex items-center gap-1.5">
-                                                        <ExternalLink className="w-3 h-3" />
-                                                        View Report
-                                                    </button>
-                                                </Link>
-                                                <button
-                                                    onClick={() => rerunAnalysis(a.id, a.businessName)}
-                                                    disabled={submitting}
-                                                    className="p-2 text-emerald-500 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors"
-                                                    title="Rerun analysis"
-                                                >
-                                                    <RefreshCw className="w-4 h-4" />
-                                                </button>
-                                            </>
-                                        )}
-                                        {a.status === 'FAILED' && (
-                                            <>
-                                                <span className="text-xs text-red-500 max-w-[200px] truncate">{a.error}</span>
-                                                <button
-                                                    onClick={() => rerunAnalysis(a.id, a.businessName)}
-                                                    disabled={submitting}
-                                                    className="px-3 py-2 bg-emerald-50 text-emerald-600 rounded-lg text-xs font-semibold hover:bg-emerald-100 transition-colors flex items-center gap-1.5"
-                                                    title="Retry analysis"
-                                                >
-                                                    <RefreshCw className="w-3 h-3" /> Retry
-                                                </button>
-                                            </>
-                                        )}
-                                        <button
-                                            onClick={() => deleteAnalysis(a.id)}
-                                            className="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors"
-                                        >
-                                            <Trash2 className="w-4 h-4" />
-                                        </button>
-                                    </div>
-                                </div>
-                            </div>
-                        ))}
-                    </div>
+                        {job.running && <p className="text-xs text-gray-500">Another analysis is running. You can start this one when it has finished.</p>}
+                    </DialogContent>
                 )}
-            </div>
+            </Dialog>
 
-            {/* Floating Terminal Widget */}
-            {showTerminal && (
-                <div className={`fixed bottom-6 right-6 z-50 transition-all duration-300 ${terminalCollapsed ? 'w-64' : 'w-[380px] sm:w-[450px]'} pointer-events-none`}>
-                    <div className="bg-[#1e1e1e] rounded-2xl shadow-2xl overflow-hidden border border-white/10 flex flex-col max-h-[500px] pointer-events-auto">
-                        {/* Terminal Header */}
-                        <div className="bg-[#2d2d2d] px-4 py-3 flex items-center justify-between shrink-0 border-b border-white/5 cursor-pointer" onClick={() => setTerminalCollapsed(!terminalCollapsed)}>
-                            <div className="flex items-center gap-2">
-                                <div className="flex gap-1.5">
-                                    <div className="w-2.5 h-2.5 rounded-full bg-red-500/30" />
-                                    <div className="w-2.5 h-2.5 rounded-full bg-yellow-500/30" />
-                                    <div className="w-2.5 h-2.5 rounded-full bg-green-500/30" />
-                                </div>
-                                <span className="ml-2 text-[10px] text-gray-400 font-mono uppercase tracking-wider">
-                                    {terminalCollapsed ? 'Scraper Paused' : 'Scraper Console'}
-                                </span>
-                            </div>
-                            <div className="flex items-center gap-3">
-                                {submitting && <div className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse" />}
-                                <button className="p-1 hover:bg-white/10 rounded transition-colors">
-                                    {terminalCollapsed ? <ChevronUp className="w-3.5 h-3.5 text-gray-400" /> : <ChevronDown className="w-3.5 h-3.5 text-gray-400" />}
-                                </button>
-                            </div>
+            <section>
+                <h2 className="text-sm font-semibold text-gray-900 mb-4">Analyses</h2>
+                <div className="space-y-3">
+                    {actionError && <Notice tone="error" onDismiss={() => setActionError('')}>{actionError}</Notice>}
+                    {listError && <Notice tone="error">{listError} Trying again.</Notice>}
+                    {analyses === null && !listError && (
+                        <div role="status" className="flex items-center justify-center py-12 text-gray-500"><Loader2 className="w-6 h-6 animate-spin mr-2" /> Loading...</div>
+                    )}
+                    {analyses?.length === 0 && (
+                        <div className="text-center py-16 px-4 bg-white rounded-2xl border border-gray-100">
+                            <MessageSquareText className="w-12 h-12 text-gray-300 mx-auto mb-3" />
+                            <p className="text-gray-500 text-sm">No analyses yet. Paste the Google Maps link of a business above to get started.</p>
                         </div>
-
-                        {/* Terminal Body */}
-                        {!terminalCollapsed && (
-                            <div className="p-4 overflow-y-auto font-mono text-[11px] space-y-1.5 flex-1 bg-black/40 backdrop-blur-md h-[300px]" >
-                                {logs.map((log, i) => (
-                                    <div key={i} className={`flex items-start gap-2 ${log.type === 'error' ? 'text-red-400' :
-                                        log.type === 'success' ? 'text-green-400' :
-                                            log.msg.includes('Loaded') ? 'text-blue-300' : 'text-gray-300'
-                                        }`}>
-                                        <span className="opacity-30 select-none whitespace-nowrap">{new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
-                                        <span className="break-all">{log.msg}</span>
-                                    </div>
-                                ))}
-                                {submitting && (
-                                    <div className="text-gray-500 animate-pulse flex items-center gap-1">
-                                        <span className="w-1.5 h-3 bg-gray-500" />
-                                    </div>
-                                )}
-                                <div id="terminal-end" />
-                            </div>
-                        )}
-                    </div>
+                    )}
+                    {analyses?.map(a => (
+                        <AnalysisRow key={a.id} analysis={a} busy={job.running} deleting={deleting === a.id} onRerun={() => rerun(a)} onDelete={() => remove(a)} />
+                    ))}
                 </div>
-            )}
+            </section>
+
+            <ProgressTerminal state={job.state} lines={job.lines} onClose={job.dismiss} />
+        </div>
+    );
+}
+
+const STATUS: Record<string, { icon: typeof Clock; color: string; label: string }> = {
+    PENDING: { icon: Clock, color: 'text-gray-400', label: 'Waiting' },
+    SCRAPING: { icon: Loader2, color: 'text-amber-500 animate-spin', label: 'Collecting reviews' },
+    ANALYZING: { icon: Loader2, color: 'text-blue-500 animate-spin', label: 'Analyzing' },
+    COMPLETED: { icon: CheckCircle, color: 'text-emerald-500', label: 'Completed' },
+    FAILED: { icon: AlertTriangle, color: 'text-red-500', label: 'Failed' },
+};
+
+function AnalysisRow({ analysis: a, busy, deleting, onRerun, onDelete }: {
+    analysis: ReviewAnalysisSummary; busy: boolean; deleting: boolean; onRerun: () => void; onDelete: () => void;
+}) {
+    const { icon: StatusIcon, color, label } = STATUS[a.status] ?? STATUS.PENDING;
+    const running = RUNNING.includes(a.status);
+    const partial = a.collectedReviews > 0 && a.collectedReviews < a.totalReviews;
+    return (
+        <div className={`bg-white rounded-xl border border-gray-100 shadow-sm p-4 flex flex-col md:flex-row md:items-center gap-3 md:gap-4 ${deleting ? 'opacity-50' : ''}`}>
+            <div className="flex items-center gap-2 md:w-40 shrink-0">
+                <StatusIcon className={`w-4 h-4 ${color}`} />
+                <span className="text-xs font-medium text-gray-600">{label}</span>
+            </div>
+            <div className="flex-1 min-w-0">
+                <h3 dir="auto" className="text-sm font-semibold text-gray-900 break-words">
+                    <Link href={`/reviews/${a.id}`} className="hover:text-violet-700">{a.businessName}</Link>
+                </h3>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-gray-500 mt-0.5">
+                    {a.averageRating > 0 && <span className="flex items-center gap-1"><Star className="w-3 h-3 text-amber-400 fill-amber-400" /> {a.averageRating.toFixed(1)}</span>}
+                    {partial
+                        ? <span>{a.collectedReviews.toLocaleString()} of {a.totalReviews.toLocaleString()} reviews collected</span>
+                        : (a.totalReviews || a.collectedReviews) > 0 && <span>{countReviews(a.totalReviews || a.collectedReviews)}</span>}
+                    {a.runCount > 1 && <span>{a.runCount} runs</span>}
+                    <span>{new Date(a.lastRunAt || a.createdAt).toLocaleDateString()}</span>
+                </div>
+                {a.error && !running && <p className={`text-xs mt-1 break-words ${a.status === 'FAILED' ? 'text-red-600' : 'text-amber-700'}`}>{a.error}</p>}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+                {a.status === 'COMPLETED' && (
+                    <Link href={`/reviews/${a.id}`} className="px-4 h-9 bg-violet-50 text-violet-700 rounded-lg text-xs font-semibold hover:bg-violet-100 transition-colors flex items-center gap-1.5">
+                        <ExternalLink className="w-3 h-3" /> View report
+                    </Link>
+                )}
+                {!running && (
+                    <button onClick={onRerun} disabled={busy} className="px-3 h-9 bg-emerald-50 text-emerald-700 rounded-lg text-xs font-semibold hover:bg-emerald-100 disabled:opacity-50 transition-colors flex items-center gap-1.5">
+                        <RefreshCw className="w-3 h-3" /> {a.status === 'FAILED' ? 'Try again' : 'Rerun'}
+                    </button>
+                )}
+                <button onClick={onDelete} disabled={deleting} aria-label={`Delete the analysis of ${a.businessName}`} title="Delete" className="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors">
+                    <Trash2 className="w-4 h-4" />
+                </button>
+            </div>
         </div>
     );
 }

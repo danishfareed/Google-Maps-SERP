@@ -1,24 +1,25 @@
 import { NextResponse } from 'next/server';
-import { exec } from 'child_process';
-import { promisify } from 'util';
-import path from 'path';
-import fs from 'fs';
+import { prisma } from '@/lib/prisma';
 import { logger } from '@/lib/logger';
+import { isForwardedFromElsewhere, isLoopbackHost, rejectionReason } from '@/lib/requestGuard';
+import { canSelfUpdate, readVersion, runSelfUpdate } from '@/lib/selfUpdate';
 
-const execAsync = promisify(exec);
-
-// Root directory of the project
 const PROJECT_ROOT = process.cwd();
 
+const globalForUpdate = globalThis as unknown as { gbpUpdateRunning?: boolean };
+
 export async function GET() {
-    // Return the current local version
-    try {
-        const pkgPath = path.join(PROJECT_ROOT, 'package.json');
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
-        return NextResponse.json({ version: pkg.version });
-    } catch {
-        return NextResponse.json({ version: 'unknown' });
-    }
+    return NextResponse.json({ version: readVersion(PROJECT_ROOT), canUpdate: canSelfUpdate(PROJECT_ROOT) });
+}
+
+/** Copy the database next to itself, including what is still in its write-ahead log. */
+async function backupDatabase(): Promise<string | null> {
+    const databases = await prisma.$queryRaw<{ name: string; file: string }[]>`PRAGMA database_list`;
+    const file = databases.find(d => d.name === 'main')?.file;
+    if (!file) return null;
+    const target = `${file}.backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    await prisma.$executeRawUnsafe('VACUUM INTO ?', target);
+    return target;
 }
 
 export async function POST(req: Request) {
@@ -27,54 +28,38 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: 'Use the desktop app updater instead' }, { status: 400 });
     }
 
-    // Security: Only allow requests from localhost
-    const forwarded = req.headers.get('x-forwarded-for');
-    const host = req.headers.get('host') || '';
-    const isLocalhost = host.startsWith('localhost') || host.startsWith('127.0.0.1') || host.startsWith('::1');
-    const isLocalForwarded = !forwarded || forwarded === '127.0.0.1' || forwarded === '::1' || forwarded === 'localhost';
+    // This replaces the program code, so only the person at this computer may
+    // start it. The origin is checked here as well as in src/proxy.ts, so that
+    // the route never depends on the proxy being in place.
+    if (!isLoopbackHost(req.headers.get('host')) || isForwardedFromElsewhere(req.headers)) {
+        return NextResponse.json({ error: 'Updates can only be started on the computer that runs the app (http://localhost)' }, { status: 403 });
+    }
+    const refused = rejectionReason(req.headers, { desktop: false });
+    if (refused) return NextResponse.json({ error: refused }, { status: 403 });
 
-    if (!isLocalhost || !isLocalForwarded) {
-        return NextResponse.json({ error: 'Update endpoint is only accessible from localhost' }, { status: 403 });
+    if (!canSelfUpdate(PROJECT_ROOT)) {
+        return NextResponse.json({
+            error: 'This copy was not installed with git and cannot update itself. Download the new version from GitHub.',
+        }, { status: 409 });
+    }
+    if (globalForUpdate.gbpUpdateRunning) {
+        return NextResponse.json({ error: 'An update is already running' }, { status: 409 });
     }
 
+    globalForUpdate.gbpUpdateRunning = true;
     try {
-        const logs: string[] = [];
-
-        const run = async (cmd: string, label: string) => {
-            logs.push(`[${label}] Running: ${cmd}`);
-            const { stdout, stderr } = await execAsync(cmd, {
-                cwd: PROJECT_ROOT,
-                timeout: 120_000, // 2 minute timeout per step
-            });
-            if (stdout.trim()) logs.push(`[${label}] ${stdout.trim()}`);
-            if (stderr.trim()) logs.push(`[${label}] STDERR: ${stderr.trim()}`);
-        };
-
-        // Step 1: Pull latest code from GitHub
-        await run('git pull --ff-only origin main', 'git');
-
-        // Step 2: Install any new dependencies
-        await run('pnpm install --frozen-lockfile 2>&1 || npm install 2>&1', 'deps');
-
-        // Step 3: Apply any new database migrations
-        await run('npx prisma db push --accept-data-loss 2>&1 || echo "Prisma push skipped"', 'db');
-
-        // Step 4: Read the new version from package.json
-        const pkgPath = path.join(PROJECT_ROOT, 'package.json');
-        const newPkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
-
+        const result = await runSelfUpdate(PROJECT_ROOT, backupDatabase);
+        if (!result.success) {
+            await logger.error(`Update failed: ${result.error}`, 'SYSTEM', { logs: result.logs });
+            return NextResponse.json({ success: false, error: result.error, logs: result.logs }, { status: 500 });
+        }
         return NextResponse.json({
             success: true,
-            newVersion: newPkg.version,
-            logs,
+            newVersion: result.version,
+            logs: result.logs,
             message: 'Update successful! Please restart the app to apply changes.',
         });
-    } catch (error: any) {
-        logger.error(`Update failed: ${error.message}`, 'SYSTEM');
-        return NextResponse.json({
-            success: false,
-            error: error.message,
-            logs: [error.stderr || error.stdout || error.message],
-        }, { status: 500 });
+    } finally {
+        globalForUpdate.gbpUpdateRunning = false;
     }
 }

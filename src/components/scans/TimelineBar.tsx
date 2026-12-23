@@ -1,124 +1,75 @@
 'use client';
 
 import { Clock, ChevronLeft, ChevronRight } from 'lucide-react';
-import { useRef } from 'react';
-
-interface Run {
-    runId: string;
-    runAt: string;
-    resultCount: number;
-}
+import { useEffect, useRef } from 'react';
+import type { ReportRun } from './reportData';
 
 interface TimelineBarProps {
-    runs: Run[];
+    runs: ReportRun[];
     activeRunId: string | null;
     onSelectRun: (runId: string) => void;
 }
 
+const day = (date: Date) => date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+const time = (date: Date) => date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+
 export function TimelineBar({ runs, activeRunId, onSelectRun }: TimelineBarProps) {
     const scrollRef = useRef<HTMLDivElement>(null);
+    const activeRef = useRef<HTMLButtonElement>(null);
+
+    useEffect(() => {
+        const [bar, button] = [scrollRef.current, activeRef.current];
+        // Scrolls the bar only; scrollIntoView would also move the page.
+        if (bar && button) bar.scrollLeft = button.offsetLeft - (bar.clientWidth - button.offsetWidth) / 2;
+    }, [activeRunId, runs.length]);
 
     if (runs.length <= 1) return null; // Don't show for single-run scans
 
-    const scroll = (direction: 'left' | 'right') => {
-        if (scrollRef.current) {
-            scrollRef.current.scrollBy({
-                left: direction === 'left' ? -200 : 200,
-                behavior: 'smooth'
-            });
-        }
-    };
-
-    const formatRunDate = (dateStr: string) => {
-        const date = new Date(dateStr);
-        const now = new Date();
-        const diffMs = now.getTime() - date.getTime();
-        const diffHrs = diffMs / (1000 * 60 * 60);
-
-        if (diffHrs < 1) return 'Just now';
-        if (diffHrs < 24) return `${Math.round(diffHrs)}h ago`;
-
-        return date.toLocaleDateString('en-US', {
-            month: 'short',
-            day: 'numeric',
-            hour: 'numeric',
-            minute: '2-digit'
-        });
-    };
-
-    const formatRunLabel = (dateStr: string) => {
-        return new Date(dateStr).toLocaleDateString('en-US', {
-            month: 'short',
-            day: 'numeric',
-        });
-    };
+    const scroll = (direction: -1 | 1) => scrollRef.current?.scrollBy({ left: direction * 240, behavior: 'smooth' });
+    const arrowClass = 'shrink-0 w-7 h-7 rounded-full bg-gray-100 hover:bg-gray-200 flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500';
 
     return (
-        <div className="bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden">
+        <section aria-label="Scan runs" className="bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden [contain:inline-size]">
             <div className="flex items-center gap-2 px-3 py-2 border-b border-gray-100 bg-gray-50/50">
                 <Clock size={14} className="text-blue-600" />
-                <span className="text-[10px] font-black text-gray-500 uppercase tracking-widest">Scan Timeline</span>
-                <span className="text-[10px] font-medium text-gray-400 ml-auto">{runs.length} runs</span>
+                <h2 className="text-xs font-bold text-gray-600 uppercase tracking-wide">Scan Timeline</h2>
+                <span className="text-xs text-gray-500 ml-auto">{runs.length} runs</span>
             </div>
             <div className="flex items-center gap-1 px-2 py-2">
                 {runs.length > 4 && (
-                    <button
-                        onClick={() => scroll('left')}
-                        className="shrink-0 w-6 h-6 rounded-full bg-gray-100 hover:bg-gray-200 flex items-center justify-center transition-colors"
-                    >
-                        <ChevronLeft size={12} className="text-gray-500" />
+                    <button type="button" aria-label="Earlier runs" onClick={() => scroll(-1)} className={arrowClass}>
+                        <ChevronLeft size={14} className="text-gray-600" />
                     </button>
                 )}
-
-                <div
-                    ref={scrollRef}
-                    className="flex-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar px-1"
-                >
+                <div ref={scrollRef} className="relative flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar px-1 py-1">
                     {runs.map((run, idx) => {
-                        const isActive = run.runId === activeRunId;
-                        const isLatest = idx === runs.length - 1;
-
+                        const selected = run.runId === activeRunId;
+                        const date = new Date(run.runAt);
                         return (
                             <button
                                 key={run.runId}
+                                ref={selected ? activeRef : undefined}
+                                type="button"
+                                aria-pressed={selected}
                                 onClick={() => onSelectRun(run.runId)}
-                                className={`
-                                    shrink-0 flex flex-col items-center gap-0.5 px-3 py-1.5 rounded-lg
-                                    transition-all text-center min-w-[80px] relative
-                                    ${isActive
-                                        ? 'bg-blue-600 text-white shadow-md shadow-blue-200'
-                                        : 'bg-gray-50 text-gray-600 hover:bg-gray-100 border border-gray-100'
-                                    }
-                                `}
+                                className={`shrink-0 flex flex-col items-center px-3 py-1.5 rounded-lg border transition-colors min-w-[92px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 ${selected
+                                    ? 'bg-blue-600 border-blue-600 text-white'
+                                    : 'bg-gray-50 border-gray-200 text-gray-700 hover:bg-gray-100'}`}
                             >
-                                {isLatest && (
-                                    <span className={`absolute -top-1.5 right-1 text-[7px] font-black uppercase tracking-widest px-1 py-0 rounded ${isActive ? 'bg-white text-blue-600' : 'bg-blue-100 text-blue-600'}`}>
-                                        Latest
-                                    </span>
-                                )}
-                                <span className="text-[10px] font-bold leading-tight">
-                                    {formatRunLabel(run.runAt)}
-                                </span>
-                                <span className={`text-[9px] leading-tight ${isActive ? 'text-blue-100' : 'text-gray-400'}`}>
-                                    {formatRunDate(run.runAt)}
-                                </span>
-                                <span className={`text-[8px] font-medium ${isActive ? 'text-blue-200' : 'text-gray-300'}`}>
-                                    {run.resultCount} pts
+                                <span className="text-xs font-bold">{day(date)}{idx === runs.length - 1 && ' (latest)'}</span>
+                                <span className={`text-[11px] ${selected ? 'text-blue-100' : 'text-gray-500'}`}>
+                                    {time(date)}, {run.resultCount} pins
                                 </span>
                             </button>
                         );
                     })}
                 </div>
-
                 {runs.length > 4 && (
-                    <button
-                        onClick={() => scroll('right')}
-                        className="shrink-0 w-6 h-6 rounded-full bg-gray-100 hover:bg-gray-200 flex items-center justify-center transition-colors"
-                    >
-                        <ChevronRight size={12} className="text-gray-500" />
+                    <button type="button" aria-label="Later runs" onClick={() => scroll(1)} className={arrowClass}>
+                        <ChevronRight size={14} className="text-gray-600" />
                     </button>
                 )}
             </div>
-        </div>
+        </section>
     );
 }

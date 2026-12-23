@@ -1,6 +1,7 @@
 import { runScan } from './scanner';
 import { prisma } from './prisma';
 import { logger } from './logger';
+import { runStartedAt } from './runId';
 
 /**
  * In-process scan queue with concurrency control and DB-backed recovery.
@@ -8,176 +9,183 @@ import { logger } from './logger';
  *
  * MAX_CONCURRENT = 2 means at most 2 Chromium browsers run at once.
  * Additional scans are queued and started as slots become available.
- *
- * On process restart, call `recoverQueue()` to re-enqueue any scans
- * that were RUNNING (interrupted) or PENDING in the database.
  */
 
 const MAX_CONCURRENT = 2;
 
-interface QueueItem {
-    scanId: string;
-    addedAt: Date;
+/** An interrupted run older than this is reported instead of silently continued. */
+const MAX_RESUME_AGE_MS = 24 * 60 * 60 * 1000;
+
+export type EnqueueResult = 'started' | 'queued' | 'duplicate';
+
+interface ActiveScan {
+    controller: AbortController;
+    done: Promise<void>;
+    /** Enqueued again while still running: give it another turn afterwards. */
+    again: boolean;
 }
 
-// In-process state (lives as long as the Next.js server process)
-const activeScanIds = new Set<string>();
-const queue: QueueItem[] = [];
+interface QueueState {
+    active: Map<string, ActiveScan>;
+    queue: string[];
+    recovery: Promise<{ recovered: number }> | null;
+}
 
-// Guard to prevent concurrent recovery calls
-let recoveryInProgress = false;
-let recoveryDone = false;
+// Shared by every bundle in the process (route handlers, background scheduler)
+// and kept across hot reloads, so the limit of two browsers is a real limit.
+const globalForQueue = globalThis as unknown as { gbpScanQueue?: QueueState };
+const state: QueueState = (globalForQueue.gbpScanQueue ??= { active: new Map(), queue: [], recovery: null });
 
 function processQueue() {
-    while (activeScanIds.size < MAX_CONCURRENT && queue.length > 0) {
-        const next = queue.shift()!;
-        startScan(next.scanId);
+    while (state.active.size < MAX_CONCURRENT && state.queue.length > 0) {
+        startScan(state.queue.shift()!);
     }
 }
 
 function startScan(scanId: string) {
-    activeScanIds.add(scanId);
-    logger.info(`[Queue] Starting scan ${scanId}. Active: ${activeScanIds.size}/${MAX_CONCURRENT}, Queued: ${queue.length}`, 'QUEUE');
+    const controller = new AbortController();
+    const entry: ActiveScan = { controller, again: false, done: Promise.resolve() };
+    state.active.set(scanId, entry);
+    logger.debug(`[Queue] Starting scan ${scanId}. Active: ${state.active.size}/${MAX_CONCURRENT}, Queued: ${state.queue.length}`, 'QUEUE');
 
-    runScan(scanId)
-        .catch(err => {
-            logger.error(`[Queue] Scan ${scanId} crashed: ${err.message}`, 'QUEUE', { scanId, stack: err.stack });
+    entry.done = runScan(scanId, controller.signal)
+        .then(() => { }, err => {
+            logger.error(`[Queue] Scan ${scanId} crashed: ${err?.message ?? err}`, 'QUEUE', { scanId, stack: err?.stack });
         })
         .finally(() => {
-            activeScanIds.delete(scanId);
-            logger.info(`[Queue] Scan ${scanId} finished. Active: ${activeScanIds.size}/${MAX_CONCURRENT}, Queued: ${queue.length}`, 'QUEUE');
+            state.active.delete(scanId);
+            if (entry.again && !state.queue.includes(scanId)) state.queue.push(scanId);
+            logger.debug(`[Queue] Scan ${scanId} finished. Active: ${state.active.size}/${MAX_CONCURRENT}, Queued: ${state.queue.length}`, 'QUEUE');
             processQueue(); // Start next queued scan
         });
 }
 
 /**
  * Enqueue a scan. Starts immediately if under the concurrency limit,
- * otherwise waits in FIFO order.
- *
- * Returns: 'started' | 'queued' | 'duplicate'
+ * otherwise waits in FIFO order. The scanner only runs scans that are PENDING,
+ * so a needless enqueue does no harm.
  */
-export function enqueueScan(scanId: string): 'started' | 'queued' | 'duplicate' {
-    // Prevent double-enqueue
-    if (activeScanIds.has(scanId)) {
-        logger.warn(`[Queue] Scan ${scanId} is already running. Ignoring duplicate enqueue.`, 'QUEUE');
+export function enqueueScan(scanId: string): EnqueueResult {
+    const running = state.active.get(scanId);
+    if (running) {
+        running.again = true;
         return 'duplicate';
     }
-    if (queue.some(q => q.scanId === scanId)) {
-        logger.warn(`[Queue] Scan ${scanId} is already queued. Ignoring duplicate enqueue.`, 'QUEUE');
-        return 'duplicate';
-    }
+    if (state.queue.includes(scanId)) return 'duplicate';
 
-    if (activeScanIds.size < MAX_CONCURRENT) {
+    if (state.active.size < MAX_CONCURRENT) {
         startScan(scanId);
         return 'started';
-    } else {
-        queue.push({ scanId, addedAt: new Date() });
-        logger.info(`[Queue] Scan ${scanId} queued. Position: ${queue.length}. Active: ${activeScanIds.size}/${MAX_CONCURRENT}`, 'QUEUE');
-        return 'queued';
     }
+    state.queue.push(scanId);
+    logger.info(`[Queue] Scan ${scanId} queued. Position: ${state.queue.length}. Active: ${state.active.size}/${MAX_CONCURRENT}`, 'QUEUE');
+    return 'queued';
 }
 
 /**
- * Check if a specific scan is currently active (running).
+ * Take a scan out of the queue, or interrupt it if it is running. The caller
+ * must have changed (or deleted) the database row first: the scanner looks there
+ * to learn why it was interrupted. Returns whether there was anything to cancel.
  */
+export function cancelScan(scanId: string): boolean {
+    const position = state.queue.indexOf(scanId);
+    if (position >= 0) state.queue.splice(position, 1);
+
+    const running = state.active.get(scanId);
+    if (running) {
+        running.again = false;
+        running.controller.abort();
+    }
+    return position >= 0 || !!running;
+}
+
+/** Check if a specific scan is currently active (running). */
 export function isScanActive(scanId: string): boolean {
-    return activeScanIds.has(scanId);
+    return state.active.has(scanId);
 }
 
-/**
- * Get the current queue status.
- */
+/** Check if a specific scan is waiting for a free slot. */
+export function isScanQueued(scanId: string): boolean {
+    return state.queue.includes(scanId);
+}
+
+/** Wait for a scan that is winding down. Resolves to false if it is still busy after the timeout. */
+export async function waitUntilIdle(scanId: string, timeoutMs = 10_000): Promise<boolean> {
+    const running = state.active.get(scanId);
+    if (!running) return true;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); });
+    await Promise.race([running.done, timeout]);
+    clearTimeout(timer);
+    return !state.active.has(scanId);
+}
+
+/** Get the current queue status. */
 export function getQueueStatus() {
     return {
         maxConcurrent: MAX_CONCURRENT,
-        activeCount: activeScanIds.size,
-        activeScanIds: Array.from(activeScanIds),
-        queuedCount: queue.length,
-        queuedScanIds: queue.map(q => q.scanId),
+        activeCount: state.active.size,
+        activeScanIds: [...state.active.keys()],
+        queuedCount: state.queue.length,
+        queuedScanIds: [...state.queue],
     };
 }
 
 /**
- * Recover the scan queue from database state after a process restart.
+ * Pick up scans that a crash or quit left RUNNING or PENDING.
  *
- * 1. Finds all scans with status 'RUNNING' — these were interrupted mid-flight
- *    by the restart. Resets them to 'PENDING' so they start fresh.
- * 2. Finds all scans with status 'PENDING' — these were waiting to run.
- * 3. Enqueues all of them (RUNNING-turned-PENDING first, then already PENDING),
- *    ordered by createdAt so older scans get priority.
+ * Recent ones continue where they stopped: points already captured are kept.
+ * Runs interrupted more than a day ago are marked FAILED with an explanation,
+ * because mixing old and new positions in one run would be misleading.
  *
- * Safe to call multiple times; only the first invocation does real work.
+ * Runs once per process and never touches scans this process is working on.
  */
-export async function recoverQueue(): Promise<{ recovered: number }> {
-    if (recoveryDone) {
-        logger.info('[Queue] Recovery already completed. Skipping.', 'QUEUE');
-        return { recovered: 0 };
-    }
-    if (recoveryInProgress) {
-        logger.warn('[Queue] Recovery already in progress. Skipping concurrent call.', 'QUEUE');
-        return { recovered: 0 };
-    }
-
-    recoveryInProgress = true;
-
-    try {
-        logger.info('[Queue] Starting queue recovery from database...', 'QUEUE');
-
-        // Step 1: Reset any RUNNING scans back to PENDING (they were interrupted)
-        const interruptedScans = await prisma.scan.findMany({
-            where: { status: 'RUNNING' },
-            select: { id: true, keyword: true },
-            orderBy: { createdAt: 'asc' },
-        });
-
-        if (interruptedScans.length > 0) {
-            await prisma.scan.updateMany({
-                where: { status: 'RUNNING' },
-                data: { status: 'PENDING' },
-            });
-            logger.info(
-                `[Queue] Reset ${interruptedScans.length} interrupted (RUNNING) scan(s) to PENDING: ${interruptedScans.map(s => s.id).join(', ')}`,
-                'QUEUE'
-            );
-        }
-
-        // Step 2: Fetch all PENDING scans (including the ones we just reset)
-        const pendingScans = await prisma.scan.findMany({
-            where: { status: 'PENDING' },
-            select: { id: true, keyword: true },
-            orderBy: { createdAt: 'asc' },
-        });
-
-        if (pendingScans.length === 0) {
-            logger.info('[Queue] No scans to recover.', 'QUEUE');
-            recoveryDone = true;
-            return { recovered: 0 };
-        }
-
-        // Step 3: Enqueue each scan (the existing enqueueScan handles dedup and concurrency)
-        let enqueued = 0;
-        for (const scan of pendingScans) {
-            const result = enqueueScan(scan.id);
-            if (result !== 'duplicate') {
-                enqueued++;
-                logger.info(
-                    `[Queue] Recovered scan ${scan.id} (keyword: "${scan.keyword}") -> ${result}`,
-                    'QUEUE'
-                );
-            }
-        }
-
-        logger.info(`[Queue] Recovery complete. Enqueued ${enqueued} scan(s).`, 'QUEUE');
-        recoveryDone = true;
-        return { recovered: enqueued };
-    } catch (error: any) {
-        logger.error(
-            `[Queue] Recovery failed: ${error.message}`,
-            'QUEUE',
-            { stack: error.stack }
-        );
+export function recoverQueue(): Promise<{ recovered: number }> {
+    state.recovery ??= recoverFromDatabase().catch(error => {
+        state.recovery = null; // allow another attempt, e.g. once the database is ready
         throw error;
-    } finally {
-        recoveryInProgress = false;
+    });
+    return state.recovery;
+}
+
+async function recoverFromDatabase(): Promise<{ recovered: number }> {
+    const unfinished = (await prisma.scan.findMany({
+        where: { status: { in: ['RUNNING', 'PENDING'] } },
+        orderBy: { createdAt: 'asc' },
+    })).filter(scan => !isScanActive(scan.id) && !isScanQueued(scan.id));
+
+    let recovered = 0;
+    for (const scan of unfinished) {
+        const lastPoint = scan.currentRunId
+            ? await prisma.result.findFirst({
+                where: { scanId: scan.id, runId: scan.currentRunId },
+                orderBy: { capturedAt: 'desc' },
+                select: { capturedAt: true },
+            })
+            : null;
+        const lastActive = (lastPoint?.capturedAt ?? runStartedAt(scan.currentRunId) ?? scan.createdAt).getTime();
+        const where = { id: scan.id, status: scan.status, currentRunId: scan.currentRunId };
+
+        if (Date.now() - lastActive > MAX_RESUME_AGE_MS) {
+            const failed = await prisma.scan.updateMany({ where, data: { status: 'FAILED' } });
+            if (failed.count === 0) continue;
+            await prisma.alert.create({
+                data: {
+                    type: 'SCAN_ERROR',
+                    message: `The scan for "${scan.keyword}" was interrupted when the app closed and never finished. Run it again to get current rankings.`,
+                    scanId: scan.id,
+                },
+            });
+            await logger.warn(`[Queue] Scan ${scan.id} was interrupted on ${new Date(lastActive).toISOString()}; marked FAILED.`, 'QUEUE', { scanId: scan.id });
+            continue;
+        }
+
+        const reset = await prisma.scan.updateMany({ where, data: { status: 'PENDING' } });
+        if (reset.count === 0) continue;
+        const result = enqueueScan(scan.id);
+        if (result !== 'duplicate') recovered++;
+        await logger.info(`[Queue] Continuing interrupted scan ${scan.id} ("${scan.keyword}"): ${result}`, 'QUEUE', { scanId: scan.id });
     }
+    return { recovered };
 }

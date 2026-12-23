@@ -1,19 +1,25 @@
 /**
- * Insight Engine - Advanced Local SEO Intelligence
+ * Insight Engine - Local SEO intelligence for one scan run
  *
- * Provides sophisticated analysis algorithms for grid-based rank tracking:
- * - HHI Market Concentration (Herfindahl-Hirschman Index)
- * - CTR-weighted Share of Voice
- * - Geographic dominance analysis (quadrant breakdown)
- * - Ranking consistency / volatility scoring
- * - Review benchmarks (reviews needed for top 3)
- * - Data-driven, context-specific recommendations
+ * Every figure is computed from the captured grid points, using the definitions in rankMetrics.ts:
+ * - HHI market concentration (Herfindahl-Hirschman Index) over the #1 positions
+ * - CTR-weighted share of voice
+ * - Geographic dominance (quadrant breakdown), for the market and for the tracked business
+ * - Ranking consistency across the grid
+ * - Review benchmarks of the businesses that hold the top spots
+ * - Recommendations and opportunities, each backed by counts from the scan
+ *
+ * Unknown values stay unknown, and no advice is given on fewer than MIN_POINTS_FOR_ADVICE points.
  */
+
+import { analyzeMarket, reviewStats, type Market, type MarketBusiness, type TargetRef } from './marketAnalysis';
+import { concentrationLabel, mean, NOT_FOUND_RANK, quadrantSplitter, round, type Quadrant } from './rankMetrics';
 
 export interface CompetitorData {
     name: string;
     rank?: number;
     rating?: number;
+    /** Undefined when the review count is unknown. */
     reviews?: number;
     address?: string;
     category?: string;
@@ -24,13 +30,21 @@ export interface CompetitorData {
     appearances?: number;
     bestRank?: number;
     worstRank?: number;
+    /** Average position over all captured points, "not in the results" counted as 21. */
+    atgr?: number;
+    /** % of captured points where the business is in the results. */
+    coverage?: number;
+    /** % of the modelled clicks in this market. */
+    shareOfVoice?: number;
 }
 
 export interface InsightResult {
     threatLevel: 'low' | 'medium' | 'high' | 'critical';
+    /** Average threat score of the five strongest competitors, 0-100. */
     threatScore: number;
+    /** % of all top-3 spots on the grid that are held by the three leading businesses. */
     marketSaturation: number;
-    hhi: number; // Herfindahl-Hirschman Index (0-10000)
+    hhi: number; // Herfindahl-Hirschman Index over #1 positions (0-10000)
     hhiLabel: string;
     shareOfVoice: ShareOfVoiceEntry[];
     topThreats: CompetitorThreat[];
@@ -41,13 +55,17 @@ export interface InsightResult {
     rankingConsistency: RankingConsistency[];
     reviewBenchmarks: ReviewBenchmark;
     targetVsMarket: TargetVsMarket | null;
+    /** Points the insights are based on; points that failed are not included. */
+    capturedPoints: number;
+    failedPoints: number;
 }
 
 export interface ShareOfVoiceEntry {
     name: string;
-    sov: number; // CTR-weighted share percentage
+    sov: number; // CTR-weighted share percentage; all businesses together make 100
     appearances: number;
     avgRank: number;
+    isTarget?: boolean;
 }
 
 export interface GeographicInsight {
@@ -56,6 +74,10 @@ export interface GeographicInsight {
     avgRank: number;
     competitorCount: number;
     gridPoints: number;
+    /** Figures of the tracked business in this quadrant; undefined when none is tracked. */
+    targetSolv?: number;
+    targetCoverage?: number;
+    targetAvgRank?: number | null;
 }
 
 export interface RankingConsistency {
@@ -66,22 +88,32 @@ export interface RankingConsistency {
     bestRank: number;
     worstRank: number;
     appearances: number;
+    isTarget?: boolean;
 }
 
+/** Review figures of the competitors holding a top spot. 0 when the scan holds no review data. */
 export interface ReviewBenchmark {
     top3AvgReviews: number;
     top3AvgRating: number;
     top3MinReviews: number;
+    top3MedianReviews: number;
     top10AvgReviews: number;
     top10AvgRating: number;
     marketMedianReviews: number;
     marketMedianRating: number;
+    /** Competitors that reach the top 3 somewhere on the grid, and how many have a known review count. */
+    top3Businesses: number;
+    top3SampleSize: number;
 }
 
 export interface TargetVsMarket {
     targetName: string;
+    /** Averages over the points where a business appears; read them together with the appearances. */
     yourRank: number;
     marketAvgRank: number;
+    /** The same over the whole grid, "not in the results" counted as 21. */
+    yourAtgr: number;
+    marketAvgAtgr: number;
     yourRating: number | null;
     marketAvgRating: number;
     yourReviews: number | null;
@@ -91,15 +123,18 @@ export interface TargetVsMarket {
     yourTop3Count: number;
     yourProfileCompleteness: number | null;
     marketAvgProfileCompleteness: number;
-    rankPercentile: number; // 0-100, what % of competitors you outrank
-    reviewPercentile: number;
-    ratingPercentile: number;
+    /** % of competitors with a worse average position over the whole grid. */
+    rankPercentile: number;
+    /** Null when your own or all other values are unknown. */
+    reviewPercentile: number | null;
+    ratingPercentile: number | null;
 }
 
 export interface CompetitorThreat {
     name: string;
     threatScore: number;
     avgRank: number;
+    /** Share of voice in %. */
     marketShare: number;
     strengthFactors: string[];
     weaknesses: string[];
@@ -110,6 +145,7 @@ export interface Opportunity {
     title: string;
     description: string;
     priority: 'low' | 'medium' | 'high';
+    /** The share (%) of grid points, top-3 spots or businesses that the description refers to. */
     potentialImpact: number;
 }
 
@@ -129,371 +165,85 @@ export interface CategoryAnalysis {
     yourPosition?: number;
 }
 
-// CTR model based on industry research for Google Maps local pack
-const CTR_BY_RANK: Record<number, number> = {
-    1: 0.325, 2: 0.175, 3: 0.115,
-    4: 0.07, 5: 0.05, 6: 0.04, 7: 0.03, 8: 0.025, 9: 0.02, 10: 0.015,
-    11: 0.005, 12: 0.005, 13: 0.005, 14: 0.005, 15: 0.005,
-    16: 0.003, 17: 0.003, 18: 0.003, 19: 0.003, 20: 0.003
+export const MIN_POINTS_FOR_ADVICE = 5;
+
+const QUADRANT_NAMES: Record<Quadrant, string> = {
+    NW: 'north-west', NE: 'north-east', SW: 'south-west', SE: 'south-east',
 };
 
-function getCTR(rank: number): number {
-    return CTR_BY_RANK[Math.min(rank, 20)] || 0.001;
-}
+const pct = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
 
-/**
- * Calculate HHI (Herfindahl-Hirschman Index) for market concentration.
- * 0-1500 = competitive, 1500-2500 = moderate, 2500+ = concentrated
- */
-function calculateHHI(
-    results: Array<{ topResults: string }>,
-): { hhi: number; label: string } {
-    // Count appearances per business across all grid points
-    const appearances = new Map<string, number>();
-    let totalSlots = 0;
-
-    results.forEach(r => {
-        try {
-            const businesses = JSON.parse(r.topResults);
-            businesses.forEach((biz: any) => {
-                const key = biz.name.toLowerCase();
-                appearances.set(key, (appearances.get(key) || 0) + 1);
-                totalSlots++;
-            });
-        } catch { /* skip */ }
-    });
-
-    if (totalSlots === 0) return { hhi: 0, label: 'No Data' };
-
-    // HHI = sum of squared market shares (each share in %)
-    let hhi = 0;
-    appearances.forEach(count => {
-        const share = (count / totalSlots) * 100;
-        hhi += share * share;
-    });
-
-    let label = 'Competitive';
-    if (hhi >= 2500) label = 'Highly Concentrated';
-    else if (hhi >= 1500) label = 'Moderately Concentrated';
-
-    return { hhi: Math.round(hhi), label };
-}
-
-/**
- * Calculate CTR-weighted Share of Voice for each business
- */
-function calculateShareOfVoice(
-    results: Array<{ topResults: string }>,
-): ShareOfVoiceEntry[] {
-    const sovMap = new Map<string, { totalCTR: number; appearances: number; rankSum: number }>();
-    let grandTotalCTR = 0;
-
-    results.forEach(r => {
-        try {
-            const businesses: any[] = JSON.parse(r.topResults);
-            businesses.forEach(biz => {
-                const key = biz.name.toLowerCase();
-                const ctr = getCTR(biz.rank);
-                grandTotalCTR += ctr;
-
-                const entry = sovMap.get(key) || { totalCTR: 0, appearances: 0, rankSum: 0 };
-                entry.totalCTR += ctr;
-                entry.appearances++;
-                entry.rankSum += biz.rank;
-                sovMap.set(key, entry);
-            });
-        } catch { /* skip */ }
-    });
-
-    if (grandTotalCTR === 0) return [];
-
-    const entries: ShareOfVoiceEntry[] = [];
-    sovMap.forEach((data, key) => {
-        // Find proper name casing
-        let properName = key;
-        for (const r of results) {
-            try {
-                const businesses: any[] = JSON.parse(r.topResults);
-                const match = businesses.find(b => b.name.toLowerCase() === key);
-                if (match) { properName = match.name; break; }
-            } catch { /* skip */ }
-        }
-
-        entries.push({
-            name: properName,
-            sov: (data.totalCTR / grandTotalCTR) * 100,
-            appearances: data.appearances,
-            avgRank: data.rankSum / data.appearances,
-        });
-    });
-
-    return entries.sort((a, b) => b.sov - a.sov);
-}
-
-/**
- * Analyze geographic dominance by dividing grid into quadrants
- */
-function analyzeGeography(
-    results: Array<{ topResults: string; lat: number; lng: number }>,
-): GeographicInsight[] {
-    if (results.length < 4) return [];
-
-    // Find center point
-    const centerLat = results.reduce((s, r) => s + r.lat, 0) / results.length;
-    const centerLng = results.reduce((s, r) => s + r.lng, 0) / results.length;
-
-    // Assign each point to a quadrant
-    const quadrants: Record<string, Array<{ topResults: string }>> = {
-        'NW': [], 'NE': [], 'SW': [], 'SE': []
-    };
-
-    results.forEach(r => {
-        const ns = r.lat >= centerLat ? 'N' : 'S';
-        const ew = r.lng >= centerLng ? 'E' : 'W';
-        quadrants[ns + ew].push(r);
-    });
-
-    const insights: GeographicInsight[] = [];
-
-    Object.entries(quadrants).forEach(([quadrant, points]) => {
-        if (points.length === 0) return;
-
-        // Find dominant business in this quadrant
-        const businessRanks = new Map<string, { rankSum: number; count: number }>();
-
-        points.forEach(p => {
-            try {
-                const businesses: any[] = JSON.parse(p.topResults);
-                businesses.forEach(biz => {
-                    const key = biz.name;
-                    const entry = businessRanks.get(key) || { rankSum: 0, count: 0 };
-                    entry.rankSum += biz.rank;
-                    entry.count++;
-                    businessRanks.set(key, entry);
-                });
-            } catch { /* skip */ }
-        });
-
-        let dominant = 'Unknown';
-        let bestAvgRank = Infinity;
-        let totalCompetitors = 0;
-
-        businessRanks.forEach((data, name) => {
-            totalCompetitors++;
-            const avg = data.rankSum / data.count;
-            if (avg < bestAvgRank) {
-                bestAvgRank = avg;
-                dominant = name;
-            }
-        });
-
-        insights.push({
-            quadrant,
-            dominantBusiness: dominant,
-            avgRank: bestAvgRank === Infinity ? 0 : Math.round(bestAvgRank * 10) / 10,
-            competitorCount: totalCompetitors,
-            gridPoints: points.length,
-        });
-    });
-
-    return insights;
-}
-
-/**
- * Analyze ranking consistency (variance) across grid points
- */
-function analyzeRankingConsistency(
-    results: Array<{ topResults: string }>,
-): RankingConsistency[] {
-    const businessRanks = new Map<string, number[]>();
-
-    results.forEach(r => {
-        try {
-            const businesses: any[] = JSON.parse(r.topResults);
-            businesses.forEach(biz => {
-                const key = biz.name;
-                const ranks = businessRanks.get(key) || [];
-                ranks.push(biz.rank);
-                businessRanks.set(key, ranks);
-            });
-        } catch { /* skip */ }
-    });
-
-    const consistency: RankingConsistency[] = [];
-
-    businessRanks.forEach((ranks, name) => {
-        if (ranks.length < 2) return; // Need 2+ data points for consistency
-
-        const avg = ranks.reduce((s, r) => s + r, 0) / ranks.length;
-        const variance = ranks.reduce((s, r) => s + Math.pow(r - avg, 2), 0) / ranks.length;
-        const stdDev = Math.sqrt(variance);
-
-        let grade: 'A' | 'B' | 'C' | 'D' | 'F' = 'A';
-        if (stdDev >= 6) grade = 'F';
-        else if (stdDev >= 4) grade = 'D';
-        else if (stdDev >= 2.5) grade = 'C';
-        else if (stdDev >= 1) grade = 'B';
-
-        consistency.push({
-            name,
-            avgRank: Math.round(avg * 10) / 10,
-            stdDev: Math.round(stdDev * 10) / 10,
-            grade,
-            bestRank: Math.min(...ranks),
-            worstRank: Math.max(...ranks),
-            appearances: ranks.length,
-        });
-    });
-
-    return consistency.sort((a, b) => a.avgRank - b.avgRank);
-}
-
-/**
- * Calculate review benchmarks — what it takes to rank in top 3 / top 10
- */
-function calculateReviewBenchmarks(
-    results: Array<{ topResults: string }>,
-): ReviewBenchmark {
-    const top3Businesses: { reviews: number; rating: number }[] = [];
-    const top10Businesses: { reviews: number; rating: number }[] = [];
-    const allBusinesses: { reviews: number; rating: number }[] = [];
-    const seen = new Set<string>(); // Only count each business once
-
-    results.forEach(r => {
-        try {
-            const businesses: any[] = JSON.parse(r.topResults);
-            businesses.forEach(biz => {
-                const key = biz.name.toLowerCase();
-                if (seen.has(key)) return;
-                seen.add(key);
-
-                const entry = { reviews: biz.reviews ?? 0, rating: biz.rating ?? 0 };
-                allBusinesses.push(entry);
-                if (biz.rank <= 3) top3Businesses.push(entry);
-                if (biz.rank <= 10) top10Businesses.push(entry);
-            });
-        } catch { /* skip */ }
-    });
-
-    const median = (arr: number[]) => {
-        if (arr.length === 0) return 0;
-        const sorted = [...arr].sort((a, b) => a - b);
-        const mid = Math.floor(sorted.length / 2);
-        return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-    };
-
-    const avg = (arr: number[]) => arr.length ? arr.reduce((s, v) => s + v, 0) / arr.length : 0;
-
+function toCompetitorData(biz: MarketBusiness): CompetitorData {
     return {
-        top3AvgReviews: Math.round(avg(top3Businesses.map(b => b.reviews))),
-        top3AvgRating: Math.round(avg(top3Businesses.map(b => b.rating)) * 10) / 10,
-        top3MinReviews: top3Businesses.length ? Math.min(...top3Businesses.map(b => b.reviews)) : 0,
-        top10AvgReviews: Math.round(avg(top10Businesses.map(b => b.reviews))),
-        top10AvgRating: Math.round(avg(top10Businesses.map(b => b.rating)) * 10) / 10,
-        marketMedianReviews: Math.round(median(allBusinesses.map(b => b.reviews))),
-        marketMedianRating: Math.round(median(allBusinesses.map(b => b.rating)) * 10) / 10,
+        name: biz.label,
+        rank: biz.avgRank,
+        rating: biz.rating,
+        reviews: biz.reviews,
+        address: biz.address,
+        category: biz.category,
+        allCategories: biz.categories,
+        profileCompleteness: biz.profileCompleteness,
+        isSAB: biz.isSAB,
+        yearsInBusiness: biz.yearsInBusiness,
+        appearances: biz.appearances,
+        bestRank: biz.bestRank,
+        worstRank: biz.worstRank,
+        atgr: biz.atgr,
+        coverage: biz.coverage,
+        shareOfVoice: biz.shareOfVoice,
     };
 }
 
-/**
- * Build target vs market comparison
- */
-function buildTargetVsMarket(
-    targetProfile: CompetitorData | null,
-    allCompetitors: CompetitorData[],
-): TargetVsMarket | null {
-    if (!targetProfile) return null;
-
-    const others = allCompetitors.filter(c => c.name.toLowerCase() !== targetProfile.name.toLowerCase());
-    if (others.length === 0) return null;
-
-    const avgRank = others.reduce((s, c) => s + (c.rank ?? 21), 0) / others.length;
-    const avgRating = others.filter(c => c.rating).reduce((s, c) => s + (c.rating ?? 0), 0) / (others.filter(c => c.rating).length || 1);
-    const avgReviews = others.filter(c => c.reviews !== undefined).reduce((s, c) => s + (c.reviews ?? 0), 0) / (others.filter(c => c.reviews !== undefined).length || 1);
-    const avgAppearances = others.reduce((s, c) => s + (c.appearances ?? 0), 0) / others.length;
-    const avgProfile = others.filter(c => c.profileCompleteness).reduce((s, c) => s + (c.profileCompleteness ?? 0), 0) / (others.filter(c => c.profileCompleteness).length || 1);
-
-    // Percentiles
-    const yourRank = targetProfile.rank ?? 21;
-    const rankPercentile = (others.filter(c => (c.rank ?? 21) > yourRank).length / others.length) * 100;
-    const reviewPercentile = (others.filter(c => (c.reviews ?? 0) < (targetProfile.reviews ?? 0)).length / others.length) * 100;
-    const ratingPercentile = (others.filter(c => (c.rating ?? 0) < (targetProfile.rating ?? 0)).length / others.length) * 100;
-
-    // Count top 3 appearances from raw rank data
-    let top3Count = 0;
-    if (targetProfile.bestRank !== undefined && targetProfile.bestRank <= 3) {
-        // Estimate based on appearances and average rank
-        const totalApps = targetProfile.appearances ?? 0;
-        if (yourRank <= 3) top3Count = Math.round(totalApps * 0.8);
-        else if (yourRank <= 5) top3Count = Math.round(totalApps * 0.3);
-        else top3Count = 0;
-    }
-
-    return {
-        targetName: targetProfile.name,
-        yourRank: Math.round(yourRank * 10) / 10,
-        marketAvgRank: Math.round(avgRank * 10) / 10,
-        yourRating: targetProfile.rating ?? null,
-        marketAvgRating: Math.round(avgRating * 10) / 10,
-        yourReviews: targetProfile.reviews ?? null,
-        marketAvgReviews: Math.round(avgReviews),
-        yourAppearances: targetProfile.appearances ?? 0,
-        marketAvgAppearances: Math.round(avgAppearances * 10) / 10,
-        yourTop3Count: top3Count,
-        yourProfileCompleteness: targetProfile.profileCompleteness ?? null,
-        marketAvgProfileCompleteness: Math.round(avgProfile),
-        rankPercentile: Math.round(rankPercentile),
-        reviewPercentile: Math.round(reviewPercentile),
-        ratingPercentile: Math.round(ratingPercentile),
-    };
-}
-
-/**
- * Calculate a comprehensive threat score for a competitor
- */
-export function calculateThreatScore(competitor: CompetitorData, totalAppearances: number): number {
-    let score = 0;
-
-    // Ranking dominance (35% weight) - use continuous scale
-    const avgRank = competitor.rank ?? 21;
-    score += Math.max(0, 35 * (1 - (avgRank - 1) / 20));
-
-    // Review power (25% weight) - logarithmic scale
-    const reviews = competitor.reviews ?? 0;
-    if (reviews > 0) {
-        score += Math.min(25, 25 * (Math.log10(reviews + 1) / Math.log10(1001)));
-    }
-
-    // Rating quality (15% weight) - continuous
-    const rating = competitor.rating ?? 0;
-    score += Math.max(0, 15 * ((rating - 2) / 3)); // 2.0→0, 5.0→15
-
-    // Market presence (25% weight)
+/** Fills in the grid-wide figures for profiles that only have an average and a point count. */
+function withGridFigures(competitor: CompetitorData, gridPoints: number): CompetitorData {
+    const points = Math.max(gridPoints, competitor.appearances ?? 0, 1);
     const appearances = competitor.appearances ?? 0;
-    const presenceRatio = totalAppearances > 0 ? appearances / totalAppearances : 0;
-    score += Math.min(25, presenceRatio * 100);
+    const rank = competitor.rank ?? NOT_FOUND_RANK;
+    return {
+        ...competitor,
+        coverage: competitor.coverage ?? (appearances / points) * 100,
+        atgr: competitor.atgr ?? (rank * appearances + NOT_FOUND_RANK * (points - appearances)) / points,
+    };
+}
 
-    return Math.min(Math.round(score), 100);
+/**
+ * How strong a competitor is, 0-100. The weights are this app's own judgement, not a Google
+ * figure: 35 position over the whole grid, 25 presence on the grid, 25 number of reviews
+ * (logarithmic, full marks from 1000), 15 rating (from 2.0 to 5.0). A factor that is unknown is
+ * left out and the others are scaled up.
+ */
+export function calculateThreatScore(competitor: CompetitorData, gridPoints: number): number {
+    const { atgr, coverage, reviews, rating } = withGridFigures(competitor, gridPoints);
+
+    const factors = [
+        { weight: 35, value: 1 - (atgr! - 1) / (NOT_FOUND_RANK - 1) },
+        { weight: 25, value: coverage! / 100 },
+    ];
+    if (reviews !== undefined) factors.push({ weight: 25, value: Math.log10(reviews + 1) / 3 });
+    if (rating !== undefined) factors.push({ weight: 15, value: (rating - 2) / 3 });
+
+    const total = factors.reduce((sum, f) => sum + f.weight * Math.min(1, Math.max(0, f.value)), 0);
+    return Math.round((total / factors.reduce((sum, f) => sum + f.weight, 0)) * 100);
 }
 
 export function identifyStrengths(competitor: CompetitorData): string[] {
     const strengths: string[] = [];
-    if ((competitor.rating ?? 0) >= 4.5) strengths.push(`${competitor.rating} rating`);
+    if ((competitor.rank ?? NOT_FOUND_RANK) <= 3) strengths.push(`Avg rank #${competitor.rank!.toFixed(1)}`);
+    if ((competitor.coverage ?? 0) >= 50) strengths.push(`On ${Math.round(competitor.coverage!)}% of the grid`);
     if ((competitor.reviews ?? 0) >= 100) strengths.push(`${competitor.reviews} reviews`);
-    if ((competitor.rank ?? 21) <= 3) strengths.push(`Avg rank #${(competitor.rank ?? 0).toFixed(1)}`);
+    if ((competitor.rating ?? 0) >= 4.5) strengths.push(`${competitor.rating} rating`);
     if ((competitor.profileCompleteness ?? 0) >= 70) strengths.push(`${competitor.profileCompleteness}% profile`);
-    if ((competitor.appearances ?? 0) >= 5) strengths.push(`${competitor.appearances} grid pts`);
-    if (!competitor.isSAB) strengths.push('Physical location');
+    if (competitor.isSAB === false) strengths.push('Physical location');
     return strengths;
 }
 
 export function identifyWeaknesses(competitor: CompetitorData): string[] {
     const weaknesses: string[] = [];
-    if ((competitor.rating ?? 0) < 4.0 && (competitor.rating ?? 0) > 0) weaknesses.push(`Low rating (${competitor.rating})`);
-    if ((competitor.reviews ?? 0) < 30) weaknesses.push('Few reviews');
-    if ((competitor.profileCompleteness ?? 0) < 50 && (competitor.profileCompleteness ?? 0) > 0) weaknesses.push('Incomplete profile');
+    if (competitor.rating !== undefined && competitor.rating < 4.0) weaknesses.push(`Low rating (${competitor.rating})`);
+    if (competitor.reviews !== undefined && competitor.reviews < 30) weaknesses.push(`Few reviews (${competitor.reviews})`);
+    if (competitor.coverage !== undefined && competitor.coverage < 25) weaknesses.push('Local reach only');
+    if ((competitor.rank ?? NOT_FOUND_RANK) > 10) weaknesses.push('Avg rank below top 10');
     if (competitor.isSAB) weaknesses.push('No storefront');
-    if ((competitor.rank ?? 21) > 10) weaknesses.push('Below fold');
     return weaknesses;
 }
 
@@ -505,297 +255,411 @@ export function analyzeCategoryDominance(competitors: CompetitorData[]): Categor
 
     for (const c of competitors) {
         const cats = c.allCategories && c.allCategories.length > 0 ? c.allCategories : (c.category ? [c.category] : []);
-        for (const cat of cats) {
-            const existing = categoryMap.get(cat) || [];
-            existing.push(c);
-            categoryMap.set(cat, existing);
+        for (const cat of new Set(cats)) {
+            const existing = categoryMap.get(cat);
+            if (existing) existing.push(c);
+            else categoryMap.set(cat, [c]);
         }
     }
 
-    const analysis: CategoryAnalysis[] = [];
-    categoryMap.forEach((comps, category) => {
-        const withRating = comps.filter(c => c.rating);
-        const withReviews = comps.filter(c => c.reviews !== undefined);
-        const avgRating = withRating.length ? withRating.reduce((s, c) => s + (c.rating ?? 0), 0) / withRating.length : 0;
-        const avgReviews = withReviews.length ? withReviews.reduce((s, c) => s + (c.reviews ?? 0), 0) / withReviews.length : 0;
+    const position = (c: CompetitorData) => c.atgr ?? c.rank ?? NOT_FOUND_RANK;
+    const known = (values: Array<number | undefined>) => mean(values.filter((v): v is number => v !== undefined)) ?? 0;
 
-        const sorted = [...comps].sort((a, b) => (a.rank ?? 21) - (b.rank ?? 21));
-        analysis.push({
+    return [...categoryMap.entries()]
+        .map(([category, members]) => ({
             category,
-            competitorCount: comps.length,
-            avgRating: Math.round(avgRating * 10) / 10,
-            avgReviews: Math.round(avgReviews),
-            dominantPlayer: sorted[0]?.name || 'Unknown'
-        });
-    });
-
-    return analysis.sort((a, b) => b.competitorCount - a.competitorCount);
+            competitorCount: members.length,
+            avgRating: round(known(members.map(c => c.rating))),
+            avgReviews: Math.round(known(members.map(c => c.reviews))),
+            dominantPlayer: members.reduce((best, c) => (position(c) < position(best) ? c : best)).name,
+        }))
+        .sort((a, b) => b.competitorCount - a.competitorCount || a.category.localeCompare(b.category));
 }
 
-/**
- * Generate data-driven, context-specific recommendations
- */
-function generateRecommendations(
-    targetProfile: CompetitorData | null,
-    competitors: CompetitorData[],
-    benchmarks: ReviewBenchmark,
-    hhi: number,
-    sovEntries: ShareOfVoiceEntry[],
-): Recommendation[] {
+function analyzeGeography(market: Market): GeographicInsight[] {
+    const captured = market.points.filter(p => p.status !== 'not_captured');
+    if (captured.length < 4) return [];
+
+    const quadrantOf = quadrantSplitter(captured);
+    return (['NW', 'NE', 'SW', 'SE'] as const).flatMap(quadrant => {
+        const points = captured.filter(p => quadrantOf(p) === quadrant);
+        if (points.length === 0) return [];
+
+        const ranks = new Map<MarketBusiness, number[]>();
+        for (const point of points) {
+            for (const { business, rank } of point.entries) {
+                const list = ranks.get(business);
+                if (list) list.push(rank);
+                else ranks.set(business, [rank]);
+            }
+        }
+
+        // Leader: best average over all points of the quadrant, so that one lucky #1 does not win.
+        const atgr = (list: number[]) =>
+            (list.reduce((sum, r) => sum + Math.min(r, NOT_FOUND_RANK), 0) + (points.length - list.length) * NOT_FOUND_RANK) / points.length;
+        let leader: { business: MarketBusiness; ranks: number[]; atgr: number } | null = null;
+        for (const [business, list] of ranks) {
+            const score = atgr(list);
+            if (!leader || score < leader.atgr) leader = { business, ranks: list, atgr: score };
+        }
+
+        const targetRanks = points.map(p => p.targetRank).filter((r): r is number => r !== null);
+        return [{
+            quadrant,
+            dominantBusiness: leader?.business.label ?? 'Unknown',
+            avgRank: leader ? round(mean(leader.ranks)!) : 0,
+            competitorCount: [...ranks.keys()].filter(b => !b.isTarget).length,
+            gridPoints: points.length,
+            ...(market.target ? {
+                targetSolv: round((targetRanks.filter(r => r <= 3).length / points.length) * 100),
+                targetCoverage: round((targetRanks.length / points.length) * 100),
+                targetAvgRank: round(mean(targetRanks)),
+            } : {}),
+        }];
+    });
+}
+
+/** Spread of the positions across the grid, for businesses seen often enough to judge. */
+function analyzeRankingConsistency(market: Market): RankingConsistency[] {
+    const minPoints = Math.max(3, Math.ceil(market.capturedPoints * 0.2));
+    return market.businesses
+        .filter(b => b.appearances >= (b.isTarget ? 3 : minPoints))
+        .sort((a, b) => a.atgr - b.atgr)
+        .map(b => ({
+            name: b.label,
+            avgRank: round(b.avgRank),
+            stdDev: round(b.stdDev),
+            grade: consistencyGrade(b.stdDev),
+            bestRank: b.bestRank,
+            worstRank: b.worstRank,
+            appearances: b.appearances,
+            isTarget: b.isTarget,
+        }));
+}
+
+function consistencyGrade(stdDev: number): RankingConsistency['grade'] {
+    if (stdDev >= 6) return 'F';
+    if (stdDev >= 4) return 'D';
+    if (stdDev >= 2.5) return 'C';
+    if (stdDev >= 1) return 'B';
+    return 'A';
+}
+
+function calculateReviewBenchmarks(market: Market): ReviewBenchmark {
+    const top3 = reviewStats(market.competitors.filter(b => b.bestRank <= 3));
+    const top10 = reviewStats(market.competitors.filter(b => b.bestRank <= 10));
+    const all = reviewStats(market.competitors);
+    return {
+        top3AvgReviews: Math.round(top3.avgReviews ?? 0),
+        top3AvgRating: round(top3.avgRating ?? 0),
+        top3MinReviews: top3.minReviews ?? 0,
+        top3MedianReviews: Math.round(top3.medianReviews ?? 0),
+        top10AvgReviews: Math.round(top10.avgReviews ?? 0),
+        top10AvgRating: round(top10.avgRating ?? 0),
+        marketMedianReviews: Math.round(all.medianReviews ?? 0),
+        marketMedianRating: round(all.medianRating ?? 0),
+        top3Businesses: top3.businesses,
+        top3SampleSize: top3.withReviewData,
+    };
+}
+
+/** Whether enough review counts are known to compare the tracked business with the top 3. */
+function hasSolidReviewData(benchmarks: ReviewBenchmark): boolean {
+    return benchmarks.top3SampleSize >= 3 && benchmarks.top3SampleSize >= benchmarks.top3Businesses / 2;
+}
+
+function percentile(own: number | undefined, others: Array<number | undefined>, isBetter: (own: number, other: number) => boolean): number | null {
+    const known = others.filter((v): v is number => v !== undefined);
+    if (own === undefined || known.length === 0) return null;
+    return pct(known.filter(other => isBetter(own, other)).length, known.length);
+}
+
+function buildTargetVsMarket(target: CompetitorData | null, top3Count: number, others: CompetitorData[]): TargetVsMarket | null {
+    if (!target || others.length === 0) return null;
+    const known = (pick: (c: CompetitorData) => number | undefined) =>
+        mean(others.map(pick).filter((v): v is number => v !== undefined)) ?? 0;
+
+    return {
+        targetName: target.name,
+        yourRank: round(target.rank ?? NOT_FOUND_RANK),
+        marketAvgRank: round(known(c => c.rank)),
+        yourAtgr: round(target.atgr ?? NOT_FOUND_RANK),
+        marketAvgAtgr: round(known(c => c.atgr)),
+        yourRating: target.rating ?? null,
+        marketAvgRating: round(known(c => c.rating)),
+        yourReviews: target.reviews ?? null,
+        marketAvgReviews: Math.round(known(c => c.reviews)),
+        yourAppearances: target.appearances ?? 0,
+        marketAvgAppearances: round(known(c => c.appearances)),
+        yourTop3Count: top3Count,
+        yourProfileCompleteness: target.profileCompleteness ?? null,
+        marketAvgProfileCompleteness: Math.round(known(c => c.profileCompleteness)),
+        rankPercentile: percentile(target.atgr, others.map(c => c.atgr), (own, other) => own < other) ?? 0,
+        reviewPercentile: percentile(target.reviews, others.map(c => c.reviews), (own, other) => own > other),
+        ratingPercentile: percentile(target.rating, others.map(c => c.rating), (own, other) => own > other),
+    };
+}
+
+/** Primary category of the businesses in the top 3, by the number of top-3 spots they hold. */
+function topSpotCategory(market: Market): { category: string; share: number } | null {
+    const spots = new Map<string, number>();
+    let total = 0;
+    for (const biz of market.competitors) {
+        if (!biz.category || biz.top3Points === 0) continue;
+        spots.set(biz.category, (spots.get(biz.category) ?? 0) + biz.top3Points);
+        total += biz.top3Points;
+    }
+    const [leader] = [...spots.entries()].sort((a, b) => b[1] - a[1]);
+    return leader && total > 0 ? { category: leader[0], share: pct(leader[1], total) } : null;
+}
+
+const hasCategory = (biz: MarketBusiness, category: string) =>
+    biz.categories.some(c => c.toLowerCase() === category.toLowerCase());
+
+/** Short factual profile, e.g. "209 reviews, rated 4.8, listed as Towing service". */
+function describe(biz: MarketBusiness): string {
+    return [
+        biz.reviews !== undefined ? `${biz.reviews} reviews` : '',
+        biz.rating !== undefined ? `rated ${biz.rating}` : '',
+        biz.category ? `listed as ${biz.category}` : '',
+    ].filter(Boolean).join(', ');
+}
+
+function generateRecommendations(market: Market, benchmarks: ReviewBenchmark, trackedName: string | null): Recommendation[] {
     const recs: Recommendation[] = [];
+    const { target, capturedPoints: points, summary } = market;
 
-    const avgCompRating = competitors.filter(c => c.rating).reduce((s, c) => s + (c.rating ?? 0), 0) / (competitors.filter(c => c.rating).length || 1);
+    if (summary.failedPoints > 0 && summary.failedPoints >= summary.totalPoints * 0.1) {
+        recs.push({
+            action: 'Run this scan again for a complete picture',
+            reason: `${summary.failedPoints} of ${summary.totalPoints} grid points could not be captured. They are left out of all figures here.`,
+            priority: 0,
+            estimatedImpact: 'low',
+        });
+    }
 
-    if (targetProfile) {
-        // Profile completeness
-        const pc = targetProfile.profileCompleteness ?? 0;
-        if (pc < 70) {
+    if (points < MIN_POINTS_FOR_ADVICE) {
+        if (points > 0) {
             recs.push({
-                action: `Increase your profile completeness from ${pc}% to 80%+`,
-                reason: `Businesses with 80%+ profile completeness rank on average 2.3 positions higher. Add photos, business hours, services, and attributes.`,
+                action: 'Scan a larger grid before acting on this report',
+                reason: `Only ${points} grid point${points === 1 ? ' was' : 's were'} captured. That is too few to tell a pattern from chance.`,
                 priority: 1,
-                estimatedImpact: 'high'
+                estimatedImpact: 'low',
             });
         }
+        return recs;
+    }
 
-        // Review gap
-        const yourReviews = targetProfile.reviews ?? 0;
-        if (yourReviews < benchmarks.top3AvgReviews) {
-            const gap = benchmarks.top3AvgReviews - yourReviews;
+    const packCategory = topSpotCategory(market);
+
+    if (!target) {
+        if (trackedName) {
             recs.push({
-                action: `Acquire ${gap} more reviews to match top 3 average`,
-                reason: `Top 3 businesses in this area average ${benchmarks.top3AvgReviews} reviews with a ${benchmarks.top3AvgRating} rating. You have ${yourReviews}.`,
+                action: 'Check that the tracked business is set up correctly',
+                reason: `"${trackedName}" is not in the results at any of the ${points} captured points. Compare the name or Place ID with the Google listing.`
+                    + (packCategory ? ` If they are right, compare its primary category: ${packCategory.share}% of the top-3 spots here belong to businesses listed as "${packCategory.category}".` : ''),
+                priority: 1,
+                estimatedImpact: 'high',
+            });
+        }
+    } else {
+        if (packCategory && packCategory.share >= 40 && target.categories.length > 0 && !hasCategory(target, packCategory.category)) {
+            recs.push({
+                action: `Review your primary category against "${packCategory.category}"`,
+                reason: `${packCategory.share}% of the top-3 spots are held by businesses listed as "${packCategory.category}". Your listing shows "${target.category}". Change it only if the other category describes your main service.`,
                 priority: 2,
-                estimatedImpact: 'high'
-            });
-        } else if (yourReviews >= benchmarks.top3AvgReviews * 1.5) {
-            recs.push({
-                action: 'Leverage your review advantage in marketing',
-                reason: `You have ${yourReviews} reviews — ${Math.round((yourReviews / benchmarks.top3AvgReviews - 1) * 100)}% more than the top 3 average. Highlight this in ads and landing pages.`,
-                priority: 5,
-                estimatedImpact: 'medium'
+                estimatedImpact: 'high',
             });
         }
 
-        // Rating improvement
-        const yourRating = targetProfile.rating ?? 0;
-        if (yourRating > 0 && yourRating < avgCompRating) {
-            recs.push({
-                action: `Improve rating from ${yourRating} to ${Math.min(avgCompRating + 0.2, 5.0).toFixed(1)}+`,
-                reason: `Your ${yourRating} rating is below the market average of ${avgCompRating.toFixed(1)}. Focus on service quality and responding to negative reviews.`,
-                priority: 3,
-                estimatedImpact: 'high'
-            });
-        }
-
-        // SAB disadvantage
-        if (targetProfile.isSAB) {
-            const physicalCount = competitors.filter(c => !c.isSAB).length;
-            if (physicalCount > competitors.length * 0.6) {
+        if (target.reviews !== undefined && hasSolidReviewData(benchmarks)) {
+            const { reviews } = target;
+            if (reviews < benchmarks.top3MedianReviews) {
                 recs.push({
-                    action: 'Consider a physical location or virtual office',
-                    reason: `${Math.round((physicalCount / competitors.length) * 100)}% of competitors have physical locations, which Google favors for proximity-based rankings.`,
-                    priority: 4,
-                    estimatedImpact: 'medium'
+                    action: `Close the review gap: ${benchmarks.top3MedianReviews - reviews} more to reach the typical top-3 business`,
+                    reason: `You have ${reviews} reviews. The ${benchmarks.top3SampleSize} competitors that reach the top 3 on this grid have a median of ${benchmarks.top3MedianReviews}.`,
+                    priority: 3,
+                    estimatedImpact: reviews < benchmarks.top3MedianReviews / 2 ? 'high' : 'medium',
                 });
             }
         }
-    }
 
-    // Market-level recommendations (always show)
-    if (hhi >= 2500) {
-        const topSov = sovEntries[0];
-        if (topSov) {
+        if (target.rating !== undefined && benchmarks.top3AvgRating > 0 && target.rating <= benchmarks.top3AvgRating - 0.2) {
             recs.push({
-                action: `Target "${topSov.name}" weak points directly`,
-                reason: `This is a concentrated market — ${topSov.name} controls ${topSov.sov.toFixed(1)}% share of voice. Find their weak grid points and optimize for those areas.`,
-                priority: 6,
-                estimatedImpact: 'medium'
+                action: `Work on your ${target.rating} rating`,
+                reason: `Competitors that reach the top 3 average ${benchmarks.top3AvgRating}. Answer negative reviews and ask satisfied customers for feedback.`,
+                priority: 4,
+                estimatedImpact: 'medium',
             });
         }
-    } else if (hhi < 1000) {
-        recs.push({
-            action: 'Capitalize on fragmented market',
-            reason: `HHI of ${hhi} indicates a highly fragmented market with no dominant player. Consistent quality and review velocity can quickly establish dominance.`,
-            priority: 6,
-            estimatedImpact: 'high'
-        });
+
+        const rivals = market.competitors.filter(b => b.bestRank <= 10);
+        const withWebsite = pct(rivals.filter(b => b.website).length, rivals.length);
+        if (!target.website && rivals.length >= 5 && withWebsite >= 60) {
+            recs.push({
+                action: 'Add a website link to your profile',
+                reason: `No website was shown on your listing in this scan, while ${withWebsite}% of the competitors in the top 10 have one.`,
+                priority: 5,
+                estimatedImpact: 'medium',
+            });
+        }
     }
 
-    // Profile optimization opportunity
-    const lowProfileCount = competitors.filter(c => (c.profileCompleteness ?? 0) < 50).length;
-    if (lowProfileCount > competitors.length * 0.5) {
-        recs.push({
-            action: 'Outperform on GBP optimization',
-            reason: `${Math.round((lowProfileCount / competitors.length) * 100)}% of competitors have profiles below 50% completeness. A fully optimized profile gives you a significant competitive edge.`,
-            priority: 7,
-            estimatedImpact: 'medium'
+    const leader = market.businesses.reduce<MarketBusiness | null>((best, b) => (!best || b.firstPlaces > best.firstPlaces ? b : best), null);
+    const leaderShare = leader ? pct(leader.firstPlaces, points) : 0;
+    if (leader && leaderShare >= 40) {
+        const profile = describe(leader);
+        recs.push(leader.isTarget ? {
+            action: 'Protect your lead',
+            reason: `You are #1 at ${leader.firstPlaces} of ${points} points (${leaderShare}%). `
+                + (market.competitors[0] ? `The closest rival is ${market.competitors[0].label}, in the top 3 at ${pct(market.competitors[0].top3Points, points)}% of points.` : ''),
+            priority: 6,
+            estimatedImpact: 'medium',
+        } : {
+            action: `Study ${leader.label}, the business to beat`,
+            reason: `It is #1 at ${leader.firstPlaces} of ${points} points (${leaderShare}%)${profile ? `: ${profile}` : ''}.`,
+            priority: 6,
+            estimatedImpact: 'medium',
         });
     }
 
     return recs.sort((a, b) => a.priority - b.priority);
 }
 
-/**
- * Find market opportunities
- */
-function findOpportunities(
-    targetProfile: CompetitorData | null,
-    competitors: CompetitorData[],
-    categoryAnalysis: CategoryAnalysis[],
-    geoInsights: GeographicInsight[],
-    benchmarks: ReviewBenchmark,
-): Opportunity[] {
-    const opps: Opportunity[] = [];
+function findOpportunities(market: Market, geography: GeographicInsight[], benchmarks: ReviewBenchmark): Opportunity[] {
+    const { target, capturedPoints: points } = market;
+    if (!target || points < MIN_POINTS_FOR_ADVICE) return [];
 
-    // Review leader advantage
-    if (targetProfile) {
-        const avgReviews = competitors.reduce((s, c) => s + (c.reviews ?? 0), 0) / (competitors.length || 1);
-        if ((targetProfile.reviews ?? 0) >= avgReviews * 1.5) {
-            opps.push({
-                type: 'review',
-                title: 'Review Leader Advantage',
-                description: `You have ${targetProfile.reviews} reviews vs market average of ${Math.round(avgReviews)}. Use this social proof in campaigns.`,
-                priority: 'high',
-                potentialImpact: 85
-            });
-        }
+    const opps: Omit<Opportunity, 'priority'>[] = [];
+
+    const withinReach = market.points.filter(p => p.targetRank !== null && p.targetRank > 3 && p.targetRank <= 10).length;
+    if (withinReach >= 2 && pct(withinReach, points) >= 10) {
+        opps.push({
+            type: 'ranking',
+            title: 'Within reach of the top 3',
+            description: `You rank 4 to 10 at ${withinReach} of ${points} points. These areas need the smallest improvement to enter the local pack.`,
+            potentialImpact: pct(withinReach, points),
+        });
     }
 
-    // Low-competition categories
-    for (const cat of categoryAnalysis) {
-        if (cat.competitorCount <= 3 && cat.avgReviews < 50) {
-            opps.push({
-                type: 'category',
-                title: `Low competition: ${cat.category}`,
-                description: `Only ${cat.competitorCount} businesses in this category with avg ${cat.avgReviews} reviews. Adding this as a secondary category could boost visibility.`,
-                priority: 'medium',
-                potentialImpact: 60
-            });
-        }
-    }
-
-    // Geographic weak spots
-    for (const geo of geoInsights) {
-        if (geo.competitorCount < 5 && geo.gridPoints >= 2) {
+    const areas = geography.filter(g => g.gridPoints >= 3 && g.targetSolv !== undefined);
+    if (areas.length >= 2) {
+        // Compare on top-3 presence, or on being found at all while no area reaches the top 3 often.
+        const metric = areas.some(a => a.targetSolv! >= 20) ? 'targetSolv' as const : 'targetCoverage' as const;
+        const best = areas.reduce((a, b) => (b[metric]! > a[metric]! ? b : a));
+        const worst = areas.reduce((a, b) => (b[metric]! < a[metric]! ? b : a));
+        if (best[metric]! - worst[metric]! >= 20) {
+            const what = metric === 'targetSolv' ? 'in the top 3' : 'in the results';
             opps.push({
                 type: 'geographic',
-                title: `Low competition in ${geo.quadrant} quadrant`,
-                description: `Only ${geo.competitorCount} competitors across ${geo.gridPoints} grid points. Geographic targeting here can yield quick wins.`,
-                priority: 'medium',
-                potentialImpact: 55
+                title: `Weakest area: ${QUADRANT_NAMES[worst.quadrant as Quadrant]}`,
+                description: `You are ${what} at ${Math.round(worst[metric]!)}% of the ${worst.gridPoints} points there, compared with ${Math.round(best[metric]!)}% in the ${QUADRANT_NAMES[best.quadrant as Quadrant]}. ${worst.dominantBusiness} leads the area.`,
+                potentialImpact: 100 - Math.round(worst[metric]!),
             });
         }
     }
 
-    // Low review bar for top 3
-    if (benchmarks.top3MinReviews < 20) {
-        opps.push({
-            type: 'review',
-            title: 'Low barrier to top 3',
-            description: `Some top 3 businesses have as few as ${benchmarks.top3MinReviews} reviews. The bar to enter the local pack is low in this market.`,
-            priority: 'high',
-            potentialImpact: 80
-        });
+    if (target.reviews !== undefined && hasSolidReviewData(benchmarks)) {
+        const holders = market.competitors.filter(b => b.top3Points > 0 && b.reviews !== undefined);
+        const spots = holders.reduce((sum, b) => sum + b.top3Points, 0);
+        const weaker = holders.filter(b => b.reviews! < target.reviews!).reduce((sum, b) => sum + b.top3Points, 0);
+        if (pct(weaker, spots) >= 30) {
+            opps.push({
+                type: 'review',
+                title: 'You have more reviews than businesses ranking above you',
+                description: `${pct(weaker, spots)}% of the top-3 spots held by competitors belong to businesses with fewer reviews than your ${target.reviews}. Category, distance and profile content are the next things to compare.`,
+                potentialImpact: pct(weaker, spots),
+            });
+        }
     }
 
-    // Profile gap
-    const lowProfiles = competitors.filter(c => (c.profileCompleteness ?? 0) < 50).length;
-    if (lowProfiles > competitors.length * 0.6) {
-        opps.push({
-            type: 'profile',
-            title: 'Profile optimization edge',
-            description: `${Math.round((lowProfiles / competitors.length) * 100)}% of competitors have incomplete profiles. A fully optimized GBP gives immediate ranking advantage.`,
-            priority: 'high',
-            potentialImpact: 70
-        });
+    if (target.categories.length > 0) {
+        const holders = market.competitors.filter(b => b.bestRank <= 3 && b.categories.length > 0);
+        const used = new Map<string, number>();
+        for (const biz of holders) for (const cat of biz.categories) used.set(cat, (used.get(cat) ?? 0) + 1);
+        [...used.entries()]
+            .filter(([cat, n]) => n >= 2 && pct(n, holders.length) >= 20 && !hasCategory(target, cat))
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 2)
+            .forEach(([cat, n]) => opps.push({
+                type: 'category',
+                title: `Category to consider: ${cat}`,
+                description: `${n} of the ${holders.length} competitors that reach the top 3 are listed as "${cat}", your listing is not. Add it if you offer that service.`,
+                potentialImpact: pct(n, holders.length),
+            }));
     }
 
-    return opps.sort((a, b) => b.potentialImpact - a.potentialImpact);
+    return opps
+        .map(o => ({ ...o, priority: o.potentialImpact >= 50 ? 'high' as const : o.potentialImpact >= 25 ? 'medium' as const : 'low' as const }))
+        .sort((a, b) => b.potentialImpact - a.potentialImpact);
+}
+
+function threatLevelOf(score: number): InsightResult['threatLevel'] {
+    if (score >= 80) return 'critical';
+    if (score >= 65) return 'high';
+    if (score >= 45) return 'medium';
+    return 'low';
 }
 
 /**
- * Main analysis function — generates comprehensive market intelligence
+ * Main analysis function — generates comprehensive market intelligence.
+ *
+ * With `rawResults` (the stored points of one run, unchanged) everything is computed from them.
+ * `competitors`, `gridPointCount` and `yourProfile` are only used on their own when there are no
+ * raw results. `target` names the tracked business; without it the name in `yourProfile` is used.
  */
 export function generateInsights(
     competitors: CompetitorData[],
     gridPointCount: number,
     yourProfile?: CompetitorData | null,
-    rawResults?: Array<{ topResults: string; lat: number; lng: number }>,
+    rawResults?: Array<{ topResults: string; lat: number; lng: number; rank?: number | null; error?: string | null; cid?: string | null; placeId?: string | null }>,
+    target?: TargetRef,
 ): InsightResult {
-    const results = rawResults || [];
+    const trackedName = target?.businessName ?? yourProfile?.name ?? null;
+    const market = analyzeMarket(rawResults ?? [], target ?? { businessName: trackedName });
 
-    // HHI Market Concentration
-    const { hhi, label: hhiLabel } = calculateHHI(results);
+    const gridPoints = rawResults ? market.capturedPoints : gridPointCount;
+    const others = (rawResults ? market.competitors.map(toCompetitorData) : competitors).map(c => withGridFigures(c, gridPoints));
+    const own = market.target ? toCompetitorData(market.target) : yourProfile ? withGridFigures(yourProfile, gridPoints) : null;
 
-    // Market saturation — combine HHI with density
-    const uniqueCount = new Set(competitors.map(c => c.name.toLowerCase())).size;
-    const densityFactor = Math.min(uniqueCount / Math.max(gridPointCount, 1), 3);
-    const marketSaturation = Math.min(100, Math.round(
-        (hhi >= 2500 ? 30 : hhi >= 1500 ? 50 : 70) * densityFactor + (uniqueCount > 20 ? 20 : uniqueCount > 10 ? 10 : 0)
-    ));
+    const geographicInsights = analyzeGeography(market);
+    const reviewBenchmarks = calculateReviewBenchmarks(market);
 
-    // Share of Voice
-    const shareOfVoice = calculateShareOfVoice(results);
+    const topThreats: CompetitorThreat[] = others
+        .map(c => ({ competitor: c, threatScore: calculateThreatScore(c, gridPoints) }))
+        .sort((a, b) => b.threatScore - a.threatScore)
+        .slice(0, 5)
+        .map(({ competitor: c, threatScore }) => ({
+            name: c.name,
+            threatScore,
+            avgRank: c.rank ?? NOT_FOUND_RANK,
+            marketShare: c.shareOfVoice ?? c.coverage ?? 0,
+            strengthFactors: identifyStrengths(c),
+            weaknesses: identifyWeaknesses(c),
+        }));
+    const threatScore = Math.round(mean(topThreats.map(t => t.threatScore)) ?? 0);
 
-    // Geographic insights
-    const geographicInsights = analyzeGeography(results);
-
-    // Ranking consistency
-    const rankingConsistency = analyzeRankingConsistency(results);
-
-    // Review benchmarks
-    const reviewBenchmarks = calculateReviewBenchmarks(results);
-
-    // Target vs Market
-    const targetVsMarket = buildTargetVsMarket(yourProfile ?? null, competitors);
-
-    // Threat scores
-    const totalAppearances = competitors.reduce((s, c) => s + (c.appearances ?? 0), 0);
-    const threatsWithScores = competitors.map(c => ({
-        ...c,
-        threatScore: calculateThreatScore(c, totalAppearances || gridPointCount)
-    })).sort((a, b) => b.threatScore - a.threatScore);
-
-    const topThreats: CompetitorThreat[] = threatsWithScores.slice(0, 5).map(c => ({
-        name: c.name,
-        threatScore: c.threatScore,
-        avgRank: c.rank ?? 21,
-        marketShare: ((c.appearances ?? 0) / Math.max(gridPointCount, 1)) * 100,
-        strengthFactors: identifyStrengths(c),
-        weaknesses: identifyWeaknesses(c)
-    }));
-
-    // Category dominance
-    const categoryDominance = analyzeCategoryDominance(competitors);
-
-    // Opportunities
-    const opportunities = findOpportunities(yourProfile ?? null, competitors, categoryDominance, geographicInsights, reviewBenchmarks);
-
-    // Recommendations
-    const recommendations = generateRecommendations(yourProfile ?? null, competitors, reviewBenchmarks, hhi, shareOfVoice);
-
-    // Overall threat level
-    const avgThreatScore = topThreats.reduce((s, t) => s + t.threatScore, 0) / Math.max(topThreats.length, 1);
-    let threatLevel: 'low' | 'medium' | 'high' | 'critical' = 'low';
-    if (avgThreatScore >= 70) threatLevel = 'critical';
-    else if (avgThreatScore >= 50) threatLevel = 'high';
-    else if (avgThreatScore >= 30) threatLevel = 'medium';
+    const top3Spots = market.businesses.map(b => b.top3Points).sort((a, b) => b - a);
+    const allTop3Spots = top3Spots.reduce((sum, n) => sum + n, 0);
 
     return {
-        threatLevel,
-        threatScore: Math.round(avgThreatScore),
-        marketSaturation,
-        hhi,
-        hhiLabel,
-        shareOfVoice,
+        threatLevel: threatLevelOf(threatScore),
+        threatScore,
+        marketSaturation: pct(top3Spots.slice(0, 3).reduce((sum, n) => sum + n, 0), allTop3Spots),
+        hhi: market.hhi,
+        hhiLabel: concentrationLabel(market.hhi, market.capturedPoints),
+        shareOfVoice: market.businesses.map(b => ({
+            name: b.label, sov: b.shareOfVoice, appearances: b.appearances, avgRank: b.avgRank, isTarget: b.isTarget,
+        })),
         topThreats,
-        opportunities,
-        recommendations,
-        categoryDominance,
+        opportunities: findOpportunities(market, geographicInsights, reviewBenchmarks),
+        recommendations: rawResults ? generateRecommendations(market, reviewBenchmarks, trackedName) : [],
+        categoryDominance: analyzeCategoryDominance(others),
         geographicInsights,
-        rankingConsistency,
+        rankingConsistency: analyzeRankingConsistency(market),
         reviewBenchmarks,
-        targetVsMarket,
+        targetVsMarket: buildTargetVsMarket(own, market.target?.top3Points ?? 0, others),
+        capturedPoints: market.capturedPoints,
+        failedPoints: market.summary.failedPoints,
     };
 }

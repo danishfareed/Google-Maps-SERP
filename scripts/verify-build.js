@@ -11,7 +11,9 @@
  */
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const root = path.resolve(__dirname, '..');
 const packagedMode = process.argv.includes('--packaged');
@@ -105,6 +107,16 @@ check('CSP img-src covers all tile hosts used in src/', () => {
   return hosts.size ? `allows ${[...hosts].join(', ')}` : 'no remote image hosts found';
 });
 
+// OpenStreetMap answers requests without a Referer with an "Access blocked"
+// picture, with status 200, so every map looks broken while no request fails.
+check('map tiles are requested with a Referer', () => {
+  const main = readCode('electron/main.ts');
+  if (/['"](no-referrer|same-origin)['"]/.test(main)) {
+    throw new Error('Referrer-Policy hides the origin from tile.openstreetmap.org — maps would show "Access blocked"');
+  }
+  return 'origin is sent';
+});
+
 // ── 3. Browser install must not shell out to npx ──────────────────────────
 // Issue #8/#10/#11/#13/#16/#20/#21/#22/#25: execFile('npx.cmd', ...) without
 // shell:true throws EINVAL on Node >=20.12 (CVE-2024-27980 hardening), and it
@@ -191,35 +203,178 @@ check('chromium path resolution delegates to playwright-core', () => {
   return 'delegates to playwright-core';
 });
 
-check('playwright-core resolves a chromium path for this platform', () => {
-  const prev = process.env.PLAYWRIGHT_BROWSERS_PATH;
-  process.env.PLAYWRIGHT_BROWSERS_PATH = path.join(root, '.verify-probe');
-  try {
-    const { chromium } = require('playwright-core');
-    const p = chromium.executablePath();
-    if (!p || !p.includes('.verify-probe')) {
-      throw new Error(`executablePath() ignored PLAYWRIGHT_BROWSERS_PATH: ${p}`);
-    }
-    return path.basename(path.dirname(p));
-  } finally {
-    if (prev === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH;
-    else process.env.PLAYWRIGHT_BROWSERS_PATH = prev;
-  }
+// isBrowserInstalled() in paths.ts looks for this folder and revision.
+check('installer and app agree on where the browser is', () => {
+  const pkgDir = path.dirname(require.resolve('playwright-core/package.json'));
+  const { browsers } = JSON.parse(fs.readFileSync(path.join(pkgDir, 'browsers.json'), 'utf8'));
+  const shell = browsers.find((b) => b.name === 'chromium-headless-shell');
+  if (!shell) throw new Error('browsers.json has no chromium-headless-shell — update paths.ts and playwright-setup.ts');
+
+  const dir = path.join(os.tmpdir(), 'verify-browsers');
+  const plan = execFileSync(process.execPath, [path.join(pkgDir, 'cli.js'), 'install', '--dry-run', 'chromium-headless-shell'], {
+    env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: dir },
+    encoding: 'utf8',
+  });
+  const expected = path.join(dir, `chromium_headless_shell-${shell.revision}`);
+  if (!plan.includes(expected)) throw new Error(`the installer does not use ${expected}:\n${plan}`);
+  return path.basename(expected);
 });
 
 // ── 5. Background browser setup must never crash the app ─────────────────
 // A failed/blocked download is recoverable; it must not surface as an
 // unhandled rejection crash dialog.
-check('ensurePlaywrightBrowser call site catches rejections', () => {
-  const main = read('electron/main.ts');
-  const idx = main.indexOf('ensurePlaywrightBrowser(mainWindow)');
-  if (idx === -1) throw new Error('call site not found — update this check');
-  const tail = main.slice(idx, idx + 400);
-  if (!/\.catch\(/.test(tail)) {
+check('ensurePlaywrightBrowser never rejects', () => {
+  const setup = readCode('electron/playwright-setup.ts');
+  const fn = setup.slice(setup.indexOf('export function ensurePlaywrightBrowser'));
+  if (!/\.catch\(/.test(fn.slice(0, fn.indexOf('\n}')))) {
     throw new Error('ensurePlaywrightBrowser(...) has no .catch() — a download failure becomes a crash dialog');
   }
   return 'rejection handled';
 });
+
+// ── 6. Everything the main process requires must be in the package ────────
+// electron-builder's own dependency search is turned off, so a new dependency
+// of a dependency is missing in the installed app until it is listed.
+const yml = read('electron-builder.yml');
+
+/** Packages the main process loads, with all of their dependencies. */
+function requiredPackages() {
+  const found = new Set();
+  const visited = new Set();
+  const visit = (name, from) => {
+    let dir = from;
+    while (!fs.existsSync(path.join(dir, 'node_modules', name, 'package.json'))) {
+      if (dir === root) throw new Error(`${name} is not installed`);
+      dir = path.dirname(dir);
+    }
+    const pkgDir = path.join(dir, 'node_modules', name);
+    if (visited.has(pkgDir)) return;
+    visited.add(pkgDir);
+    // Nested copies are part of the folder of the package that contains them.
+    const [, top] = path.relative(root, pkgDir).split(path.sep);
+    found.add(top.startsWith('@') ? path.relative(root, pkgDir).split(path.sep).slice(1, 3).join('/') : top);
+    const { dependencies = {} } = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+    for (const dep of Object.keys(dependencies)) if (!BUILD_ONLY.includes(dep)) visit(dep, pkgDir);
+  };
+
+  const builtin = new Set(require('module').builtinModules);
+  for (const file of fs.readdirSync(path.join(root, 'electron')).filter((f) => f.endsWith('.ts'))) {
+    const code = readCode(`electron/${file}`).replace(/^import type .*$/gm, '');
+    for (const [, name] of code.matchAll(/(?:from |require\(|require\.resolve\(|import )['"]([^.'"][^'"]*)['"]/g)) {
+      const pkg = name.split('/').slice(0, name.startsWith('@') ? 2 : 1).join('/');
+      if (pkg !== 'electron' && !builtin.has(pkg.replace(/^node:/, ''))) visit(pkg, root);
+    }
+  }
+  return found;
+}
+/** better-sqlite3 needs these headers only to compile itself. */
+const BUILD_ONLY = ['node-addon-api'];
+
+check('electron-builder.yml lists every dependency of the main process', () => {
+  const listed = new Set([...yml.matchAll(/^\s*- "node_modules\/((?:@[^/"]+\/)?[^/"]+)\//gm)].map((m) => m[1]));
+  const required = requiredPackages();
+  const missing = [...required].filter((p) => !listed.has(p));
+  const unused = [...listed].filter((p) => !required.has(p));
+  if (missing.length) throw new Error(`missing in files[]: ${missing.join(', ')}`);
+  if (unused.length) throw new Error(`no longer needed in files[]: ${unused.join(', ')}`);
+  return `${required.size} packages`;
+});
+
+check('better-sqlite3 has a ready-made binary for every platform we ship', () => {
+  if (!yml.includes('- "node_modules/better-sqlite3/prebuilds/**"')) throw new Error('files[] does not include them');
+  for (const target of ['darwin-arm64', 'darwin-x64', 'win32-x64', 'linux-x64']) {
+    if (!fs.existsSync(path.join(root, 'node_modules/better-sqlite3/prebuilds', `${target}.node`))) {
+      throw new Error(`${target}.node is missing`);
+    }
+  }
+  return 'darwin, win32, linux';
+});
+
+// electron-builder drops a node_modules folder directly below "from".
+check('the packages of the server are copied on their own', () => {
+  if (!/from: "\.next\/standalone\/node_modules"\s+to: "standalone\/node_modules"/.test(yml)) {
+    throw new Error('add .next/standalone/node_modules to extraResources in electron-builder.yml');
+  }
+  return 'separate extraResources entry';
+});
+
+check('server-guard.js is outside the asar archive', () => {
+  if (!/asarUnpack:[\s\S]*?electron\/dist\/server-guard\.js/.test(yml)) {
+    throw new Error('add electron/dist/server-guard.js to asarUnpack — node cannot --require it from the archive');
+  }
+  return 'unpacked';
+});
+
+// ── 7. The desktop database must match prisma/schema.prisma ───────────────
+// db-schema.ts holds the schema as SQL because the Prisma CLI is not shipped.
+// A column that exists only in schema.prisma makes every query on its table
+// fail in the installed app.
+check('electron/db-schema.ts matches prisma/schema.prisma', () => {
+  const ts = require('typescript');
+  const { outputText } = ts.transpileModule(read('electron/db-schema.ts'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  });
+  const compiled = { exports: {} };
+  new Function('module', 'exports', 'require', outputText)(compiled, compiled.exports, require);
+
+  const prisma = path.join(path.dirname(require.resolve('prisma/package.json')), 'build', 'index.js');
+  const prismaSql = execFileSync(process.execPath, [
+    prisma, 'migrate', 'diff', '--from-empty', '--to-schema-datamodel', path.join(root, 'prisma/schema.prisma'), '--script',
+  ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+
+  const Database = require('better-sqlite3');
+  const describe = (sql) => {
+    const db = new Database(':memory:');
+    db.exec(sql);
+    const lines = db.prepare(`
+      SELECT t.name || '.' || c.name || ' ' || c.type || ' notnull=' || c."notnull" || ' pk=' || c.pk AS line
+      FROM sqlite_master t, pragma_table_info(t.name) c WHERE t.type = 'table' AND t.name <> '_prisma_migrations'
+      UNION ALL SELECT 'index ' || name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'`).all();
+    db.close();
+    return new Set(lines.map((l) => l.line));
+  };
+  const wanted = describe(prismaSql);
+  const actual = describe(compiled.exports.TABLES_SQL + compiled.exports.INDEXES_SQL);
+  const missing = [...wanted].filter((l) => !actual.has(l));
+  const extra = [...actual].filter((l) => !wanted.has(l));
+  if (missing.length || extra.length) {
+    throw new Error(`only in schema.prisma: ${missing.join('; ') || '-'} | only in db-schema.ts: ${extra.join('; ') || '-'}`);
+  }
+  return `${wanted.size} columns and indexes`;
+});
+
+// ── 8. Data and server files of the packaged app ──────────────────────────
+if (packagedMode) {
+  // Without these files, ZIP code grids and postal code search silently find
+  // nothing. Releases up to 1.9.6 were built with an empty folder.
+  check('postal code data is built', () => require('./build-postal-data.js').checkOutput());
+
+  check('Next.js output is complete', () => {
+    const standalone = path.join(root, '.next', 'standalone');
+    const engines = 'node_modules/.prisma/client';
+    for (const file of [
+      'server.js',
+      '.next/static',
+      'public',
+      'node_modules/playwright-core/browsers.json',
+      `${engines}/libquery_engine-darwin-arm64.dylib.node`,
+      `${engines}/libquery_engine-darwin.dylib.node`,
+      `${engines}/libquery_engine-debian-openssl-3.0.x.so.node`,
+      `${engines}/query_engine-windows.dll.node`,
+    ]) {
+      if (!fs.existsSync(path.join(standalone, file))) throw new Error(`.next/standalone/${file} is missing`);
+    }
+    return 'server, assets, browser list and database engines present';
+  });
+
+  // The file tracing of Next.js includes whole folders that the code looks at.
+  check('Next.js output holds nothing of the repository itself', () => {
+    const unwanted = ['.git', 'data', 'electron', 'tests', 'prisma', 'dist-electron', 'dev.db']
+      .filter((name) => fs.existsSync(path.join(root, '.next', 'standalone', name)));
+    if (unwanted.length > 0) throw new Error(`.next/standalone contains ${unwanted.join(', ')}. Add it to outputFileTracingExcludes in next.config.ts.`);
+    return 'clean';
+  });
+}
 
 // ── Report ────────────────────────────────────────────────────────────────
 let failed = 0;
