@@ -2,6 +2,11 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { Prisma } from '@prisma/client';
 import { logger } from '@/lib/logger';
+import { analyzeStoredRun, cancelReviewJob, listReviewRuns, readReport, recoverInterruptedReviews, reviewExtras } from '@/lib/reviewJobs';
+
+// Reports of earlier runs are recomputed on demand and never change, while the page polls
+const runReports = new Map<string, string>();
+const MAX_CACHED_REPORTS = 8;
 
 export async function GET(
     req: Request,
@@ -12,82 +17,48 @@ export async function GET(
         const url = new URL(req.url);
         const requestedRunId = url.searchParams.get('runId');
 
-        const analysis = await prisma.reviewAnalysis.findUnique({
-            where: { id },
-        });
-
+        await recoverInterruptedReviews();
+        const analysis = await prisma.reviewAnalysis.findUnique({ where: { id } });
         if (!analysis) {
             return NextResponse.json({ error: 'Analysis not found' }, { status: 404 });
         }
 
-        // Pagination params (default: page 1, 200 per page; use limit=0 for all)
-        const page = Math.max(1, parseInt(url.searchParams.get('page') || '1'));
-        const limit = parseInt(url.searchParams.get('limit') || '200');
-        const fetchAll = limit === 0;
+        // All reviews by default; ?limit=N&page=P for one page of them
+        const page = Math.max(1, parseInt(url.searchParams.get('page') || '1') || 1);
+        const limit = Math.max(0, parseInt(url.searchParams.get('limit') || '0') || 0);
 
-        // Get currentRunId via raw SQL (Prisma client doesn't know this field)
-        const currentRunIdResult: any[] = await prisma.$queryRaw(
-            Prisma.sql`SELECT currentRunId FROM ReviewAnalysis WHERE id = ${id}`
-        );
-        const currentRunId = currentRunIdResult[0]?.currentRunId || null;
-
-        // Get all distinct runs for history timeline via raw SQL
-        const rawRuns: any[] = await prisma.$queryRaw(
-            Prisma.sql`SELECT runId, MIN(runAt) as runAt, COUNT(*) as reviewCount
-             FROM Review
-             WHERE analysisId = ${id}
-             GROUP BY runId
-             ORDER BY MIN(runAt) ASC`
-        );
-
-        const runs = rawRuns.map((r: any, idx: number) => ({
-            runId: r.runId || `${id}-legacy`,
-            runAt: r.runAt ? new Date(r.runAt).toISOString() : analysis.createdAt.toISOString(),
-            reviewCount: Number(r.reviewCount),
+        const legacyRunId = `${id}-legacy`;
+        const stored = await listReviewRuns(id);
+        const runs = stored.map((r, idx) => ({
+            runId: r.runId ?? legacyRunId,
+            runAt: (r.runAt ?? analysis.createdAt).toISOString(),
+            reviewCount: r.reviewCount,
             label: `Run ${idx + 1}`,
         }));
 
-        // Determine which run to show
-        const activeRunId = requestedRunId || currentRunId || (runs.length > 0 ? runs[runs.length - 1].runId : null);
+        const latest = stored.findIndex(r => r.runId === analysis.currentRunId);
+        const currentIndex = latest >= 0 ? latest : stored.length - 1;
+        const requestedIndex = requestedRunId ? runs.findIndex(r => r.runId === requestedRunId) : -1;
+        const activeIndex = requestedIndex >= 0 ? requestedIndex : currentIndex;
+        const activeRun = stored[activeIndex];
 
-        // Build pagination SQL fragments
-        const offset = (page - 1) * limit;
-        const limitClause = fetchAll ? Prisma.sql`` : Prisma.sql` LIMIT ${limit} OFFSET ${offset}`;
-
-        // Fetch reviews for the active run with pagination
-        let reviews: any[];
-        let totalReviewCount: number;
-        if (activeRunId && runs.some(r => r.runId === activeRunId)) {
-            const matchingRun = rawRuns.find(r => (r.runId || `${id}-legacy`) === activeRunId);
-            if (matchingRun && matchingRun.runId) {
-                reviews = await prisma.$queryRaw(
-                    Prisma.sql`SELECT * FROM Review WHERE analysisId = ${id} AND runId = ${matchingRun.runId} ORDER BY rating ASC${limitClause}`
-                );
-                const countResult: any[] = await prisma.$queryRaw(
-                    Prisma.sql`SELECT COUNT(*) as cnt FROM Review WHERE analysisId = ${id} AND runId = ${matchingRun.runId}`
-                );
-                totalReviewCount = Number(countResult[0]?.cnt || 0);
-            } else {
-                reviews = await prisma.$queryRaw(
-                    Prisma.sql`SELECT * FROM Review WHERE analysisId = ${id} AND runId IS NULL ORDER BY rating ASC${limitClause}`
-                );
-                const countResult: any[] = await prisma.$queryRaw(
-                    Prisma.sql`SELECT COUNT(*) as cnt FROM Review WHERE analysisId = ${id} AND runId IS NULL`
-                );
-                totalReviewCount = Number(countResult[0]?.cnt || 0);
-            }
-        } else {
-            reviews = await prisma.$queryRaw(
-                Prisma.sql`SELECT * FROM Review WHERE analysisId = ${id} ORDER BY rating ASC${limitClause}`
-            );
-            const countResult: any[] = await prisma.$queryRaw(
-                Prisma.sql`SELECT COUNT(*) as cnt FROM Review WHERE analysisId = ${id}`
-            );
-            totalReviewCount = Number(countResult[0]?.cnt || 0);
+        const { snapshots = [], collection = null } = readReport(analysis.analysisData);
+        let analysisData = analysis.analysisData;
+        if (activeRun && activeIndex !== currentIndex) {
+            const key = runs[activeIndex].runId;
+            analysisData = runReports.get(key) ?? JSON.stringify(await analyzeStoredRun(id, activeRun, analysis.createdAt, snapshots.find(s => s.runId === activeRun.runId)));
+            if (runReports.size >= MAX_CACHED_REPORTS) runReports.delete(runReports.keys().next().value!);
+            runReports.set(key, analysisData);
         }
 
+        const rows: any[] = activeRun ? await prisma.$queryRaw(Prisma.sql`
+            SELECT * FROM Review WHERE analysisId = ${id} AND runId IS ${activeRun.runId}
+            ORDER BY rating ASC, rowid ASC${limit > 0 ? Prisma.sql` LIMIT ${limit} OFFSET ${(page - 1) * limit}` : Prisma.empty}`) : [];
+        const total = activeRun?.reviewCount ?? 0;
+
         // Convert SQLite booleans and BigInts for JSON serialization
-        reviews = reviews.map((r: any) => ({
+        const reviews = rows.map((r: any) => ({
+            ...reviewExtras(r.analysisBlob),
             ...r,
             isLikelyFake: Boolean(r.isLikelyFake),
             reviewCount: r.reviewCount != null ? Number(r.reviewCount) : null,
@@ -99,17 +70,21 @@ export async function GET(
 
         return NextResponse.json({
             ...analysis,
+            analysisData,
             createdAt: analysis.createdAt.toISOString(),
             reviews,
             runs,
-            activeRunId,
-            pagination: fetchAll ? undefined : {
+            activeRunId: runs[activeIndex]?.runId ?? null,
+            collectedReviews: total,
+            collection: activeIndex === currentIndex ? collection : null,
+            snapshots,
+            pagination: limit > 0 ? {
                 page,
                 limit,
-                total: totalReviewCount,
-                totalPages: Math.ceil(totalReviewCount / limit),
-                hasMore: page * limit < totalReviewCount,
-            },
+                total,
+                totalPages: Math.ceil(total / limit),
+                hasMore: page * limit < total,
+            } : undefined,
         });
     } catch (error: any) {
         logger.error('Reviews detail GET error', 'REVIEWS', { error: error.message });
@@ -118,12 +93,14 @@ export async function GET(
 }
 
 export async function DELETE(
-    req: Request,
+    _req: Request,
     { params }: { params: Promise<{ id: string }> }
 ) {
     try {
         const { id } = await params;
-        await prisma.reviewAnalysis.delete({ where: { id } });
+        cancelReviewJob(id);
+        const { count } = await prisma.reviewAnalysis.deleteMany({ where: { id } });
+        if (count === 0) return NextResponse.json({ error: 'Analysis not found' }, { status: 404 });
         return NextResponse.json({ success: true });
     } catch (error: any) {
         return NextResponse.json({ error: 'Failed to delete analysis', details: error.message }, { status: 500 });

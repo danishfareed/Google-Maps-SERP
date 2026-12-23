@@ -1,16 +1,17 @@
 /**
  * reviewAnalyzerCompute.ts
- * 
- * Compute functions for overview, sentiment, ratings, responses.
+ *
+ * Enrichment of single reviews, the shared timeline, and the compute functions for
+ * overview, sentiment, ratings and responses.
  */
 
-import { analyzeSentiment, computeReadability, SentimentResult } from './sentimentEngine';
-import {
-    OverviewMetrics, SentimentMetrics, RatingMetrics, ResponseMetrics,
-    ContentMetrics, LegitimacyMetrics, TemporalMetrics, ActionMetrics,
-    CompetitiveMetrics, ReviewerMetrics, ReviewAnalysisResult
-} from './reviewAnalyzerTypes';
-import { ScrapedReview } from './reviewScraper';
+import { analyzeSentiment, SentimentResult } from './sentimentEngine';
+import { OverviewMetrics, SentimentMetrics, RatingMetrics, ResponseMetrics, ReviewCoverage } from './reviewAnalyzerTypes';
+import { monthLabel, parseReviewAge, resolveReviewAge, ReviewAge, yearLabel } from './reviewDates';
+import type { RatingDistribution, ScrapedReview } from './reviewParse';
+
+export const SUSPICIOUS_THRESHOLD = 50;
+const DAY_MS = 86_400_000;
 
 export interface EnrichedReview extends ScrapedReview {
     sentimentResult: SentimentResult;
@@ -19,414 +20,539 @@ export interface EnrichedReview extends ScrapedReview {
     wordCount: number;
     fakeScore: number;
     fakeReasons: string[];
+    age: ReviewAge | null;
 }
 
-export function enrichReviews(reviews: ScrapedReview[]): EnrichedReview[] {
-    return reviews.map(r => {
-        const sentResult = analyzeSentiment(r.text, r.rating);
-        const { score: fakeScore, reasons: fakeReasons } = calculateFakeScore(r, sentResult);
+export interface TimelineMonth {
+    monthsAgo: number;
+    month: string;
+    reviews: EnrichedReview[];
+    /** The collected reviews end inside this month, so its count is a lower bound. */
+    incomplete: boolean;
+}
+
+export interface Timeline {
+    /** Oldest first. Covers at most the last 12 months, the range Google dates by month. */
+    months: TimelineMonth[];
+    years: { yearsAgo: number; period: string; reviews: EnrichedReview[] }[];
+    dated: number;
+}
+
+export interface StarSummary {
+    counts: RatingDistribution;
+    total: number;
+    average: number;
+    /** Google's own counts for every review, not only the collected ones. */
+    fromGoogle: boolean;
+}
+
+export interface AnalysisContext {
+    capturedAt: Date;
+    stars: StarSummary;
+    businessName?: string;
+    coverage: ReviewCoverage;
+    timeline: Timeline;
+}
+
+export const mean = (values: number[]): number => values.length ? values.reduce((s, v) => s + v, 0) / values.length : 0;
+export const percent = (part: number, whole: number): number => whole > 0 ? (part / whole) * 100 : 0;
+export const round = (value: number, digits = 0): number => parseFloat(value.toFixed(digits));
+
+export function median(values: number[]): number {
+    if (!values.length) return 0;
+    const sorted = [...values].sort((a, b) => a - b);
+    const middle = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+const STARS = [1, 2, 3, 4, 5] as (keyof RatingDistribution)[];
+
+export function countStars(reviews: { rating: number }[]): RatingDistribution {
+    const counts: RatingDistribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    reviews.forEach(r => { counts[r.rating as keyof RatingDistribution]++; });
+    return counts;
+}
+
+export function summarizeStars(counts: RatingDistribution, fromGoogle: boolean): StarSummary {
+    const total = STARS.reduce((sum, star) => sum + counts[star], 0);
+    return { counts, total, fromGoogle, average: total ? STARS.reduce((sum, star) => sum + star * counts[star], 0) / total : 0 };
+}
+
+export const clip = (text: string, max: number): string => text.length <= max ? text : `${text.slice(0, max).toWellFormed().trimEnd()}...`;
+
+/** A Google account can hold one review per place, so its id identifies the review. */
+export function reviewerKey(review: { reviewerUrl?: string | null; reviewerName: string }): string {
+    const contributor = review.reviewerUrl?.match(/contrib\/(\d+)/)?.[1];
+    return contributor ? `id:${contributor}` : `name:${review.reviewerName.toLowerCase().trim()}`;
+}
+
+export const normalizeReviewText = (text?: string | null): string =>
+    (text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+// ============================================================
+// ENRICHMENT
+// ============================================================
+
+export function enrichReviews(reviews: ScrapedReview[], capturedAt: Date = new Date()): EnrichedReview[] {
+    const enriched = reviews.map(r => {
+        const sentimentResult = analyzeSentiment(r.text, r.rating);
         return {
             ...r,
-            sentimentResult: sentResult,
-            sentimentScore: sentResult.compound,
-            sentimentLabel: sentResult.label,
-            wordCount: r.text ? r.text.split(/\s+/).length : 0,
-            fakeScore,
-            fakeReasons,
+            sentimentResult,
+            sentimentScore: sentimentResult.compound,
+            sentimentLabel: sentimentResult.label,
+            wordCount: r.text?.trim() ? r.text.trim().split(/\s+/).length : 0,
+            fakeScore: 0,
+            fakeReasons: [] as string[],
+            age: resolveReviewAge(r, capturedAt),
         };
     });
+
+    const copied = findCopiedTexts(enriched);
+    const spikes = new Set(findSpikes(buildTimeline(enriched)).map(s => s.monthsAgo));
+    enriched.forEach(r => {
+        const { score, reasons } = scoreSuspicion(r, {
+            copied: copied.has(normalizeReviewText(r.text)),
+            inSpike: r.age !== null && r.age.precision !== 'year' && spikes.has(r.age.months),
+        });
+        r.fakeScore = score;
+        r.fakeReasons = reasons;
+    });
+    return enriched;
 }
 
-function calculateFakeScore(review: ScrapedReview, sentiment: SentimentResult): { score: number; reasons: string[] } {
+/** Texts long enough to be distinctive that two or more different reviewers posted. */
+export function findCopiedTexts(reviews: ScrapedReview[]): Set<string> {
+    const authors = new Map<string, Set<string>>();
+    reviews.forEach(r => {
+        const text = normalizeReviewText(r.text);
+        if (text.length < 25) return;
+        if (!authors.has(text)) authors.set(text, new Set());
+        authors.get(text)!.add(reviewerKey(r));
+    });
+    return new Set([...authors].filter(([, who]) => who.size > 1).map(([text]) => text));
+}
+
+const GENERIC_TEXTS = new Set(['great place', 'nice place', 'good place', 'good', 'nice', 'great', 'excellent', 'best', 'best place', 'highly recommend',
+    'highly recommended', 'wonderful place', 'amazing place', 'amazing', 'perfect', 'good service', 'great service', 'nice service', 'recommended']);
+
+/**
+ * Suspicion score from independent signals. Star-only and short reviews are normal on
+ * Google, and missing profile data is not evidence, so neither can flag a review alone.
+ */
+function scoreSuspicion(review: EnrichedReview, corpus: { copied: boolean; inSpike: boolean }): { score: number; reasons: string[] } {
     let score = 0;
     const reasons: string[] = [];
+    const add = (points: number, reason: string) => { score += points; reasons.push(reason); };
 
-    if (!review.text || review.text.trim().length === 0) { score += 15; reasons.push('No review text provided'); }
-    else if (review.text.length < 20) { score += 10; reasons.push('Extremely short review text'); }
+    const text = review.text?.trim() || '';
+    const generic = GENERIC_TEXTS.has(normalizeReviewText(text));
+    const thin = text.length < 20;
+    const profileKnown = review.reviewCount != null;
+    const newAccount = profileKnown && review.reviewCount! <= 1;
 
+    if (corpus.copied) add(40, 'Same text posted by another reviewer');
+    if (newAccount) add(20, 'Only review this account has written');
+    else if (profileKnown && review.reviewCount! <= 3) add(8, 'Account has written very few reviews');
+    if (profileKnown && !review.photoCount) add(5, 'Account has never posted a photo');
 
+    if (!text) add(10, 'Stars only, no text');
+    else if (generic) add(10, 'Generic text with no detail');
+    else if (thin) add(6, 'Very short text');
 
-    if (review.reviewCount !== undefined && review.reviewCount <= 1) { score += 20; reasons.push('Single-review account (first/only review)'); }
-    else if (review.reviewCount !== undefined && review.reviewCount <= 3) { score += 10; reasons.push('Very few total reviews on account'); }
+    if (newAccount && thin && (review.rating === 1 || review.rating === 5)) add(10, 'Extreme rating from a new account without any detail');
+    if (newAccount && corpus.inSpike) add(15, 'New account that posted during an unusual surge of reviews');
+    if (contradictsStars(review)) add(15, `${review.rating}-star rating but the text says the opposite`);
 
-    if (!review.photoCount || review.photoCount === 0) { score += 5; reasons.push('No photos ever uploaded'); }
-
-    if ((review.rating === 1 || review.rating === 5) && (!review.text || review.text.length < 30)) {
-        score += 10; reasons.push('Extreme rating with minimal text');
-    }
-
-    if (review.text && review.text === review.text.toUpperCase() && review.text.length > 10) {
-        score += 5; reasons.push('Entire review in ALL CAPS');
-    }
-
-    if (review.text) {
-        const generic = ['great place', 'nice place', 'good', 'excellent', 'best place', 'highly recommend', 'wonderful place', 'amazing place'];
-        const lower = review.text.toLowerCase().trim();
-        if (generic.includes(lower) || (lower.length < 15 && review.rating === 5)) {
-            score += 15; reasons.push('Generic/boilerplate review text');
-        }
-    }
-
-    // Rating-text alignment check
-    if (review.text && review.rating === 5 && sentiment.label === 'NEGATIVE') {
-        score += 15; reasons.push('5-star rating but negative text sentiment (inconsistent)');
-    }
-    if (review.text && review.rating === 1 && sentiment.label === 'POSITIVE') {
-        score += 15; reasons.push('1-star rating but positive text sentiment (inconsistent)');
-    }
-
-    // Duplicate/repetitive text check
-    if (review.text) {
-        const words = review.text.toLowerCase().split(/\s+/);
-        const unique = new Set(words);
-        if (words.length > 5 && unique.size / words.length < 0.5) {
-            score += 10; reasons.push('Highly repetitive text');
-        }
-    }
+    const words = normalizeReviewText(text).split(' ').filter(Boolean);
+    if (words.length >= 12 && new Set(words).size / words.length < 0.45) add(10, 'Highly repetitive text');
 
     return { score: Math.min(score, 100), reasons };
 }
 
-export function computeOverview(reviews: EnrichedReview[]): OverviewMetrics {
-    const avgRating = reviews.reduce((s, r) => s + r.rating, 0) / reviews.length;
-    const sorted = [...reviews].sort((a, b) => a.rating - b.rating);
-    const median = sorted[Math.floor(sorted.length / 2)]?.rating || 0;
-    const avgSentiment = reviews.reduce((s, r) => s + r.sentimentScore, 0) / reviews.length;
-    const responseRate = reviews.filter(r => r.responseText).length / reviews.length * 100;
-    const fakePercent = reviews.filter(r => r.fakeScore >= 50).length / reviews.length * 100;
+/** The words clearly point the other way than the stars. */
+export function contradictsStars(review: EnrichedReview): boolean {
+    const { textScore, positiveWords, negativeWords } = review.sentimentResult;
+    if (review.rating >= 4) return textScore <= -0.5 && negativeWords.length >= 2;
+    if (review.rating <= 2) return textScore >= 0.6 && positiveWords.length >= 2;
+    return false;
+}
 
-    // NPS: promoters (4-5) minus detractors (1-2)
-    const promoters = reviews.filter(r => r.rating >= 4).length / reviews.length * 100;
-    const detractors = reviews.filter(r => r.rating <= 2).length / reviews.length * 100;
-    const nps = Math.round(promoters - detractors);
+// ============================================================
+// TIMELINE
+// ============================================================
 
-    // Customer satisfaction index
-    const csi = Math.round((avgRating / 5) * 100);
+export function buildTimeline(reviews: EnrichedReview[], options: { capturedAt?: Date; isPartial?: boolean } = {}): Timeline {
+    const capturedAt = options.capturedAt || new Date();
+    const dated = reviews.filter(r => r.age !== null);
+    const recent = dated.filter(r => r.age!.precision !== 'year' && r.age!.months < 12);
 
-    // Review authenticity
-    const authScore = Math.round(100 - fakePercent);
+    const yearOf = (r: EnrichedReview) => Math.floor(r.age!.months / 12);
+    const oldestYear = dated.length ? Math.max(...dated.map(yearOf)) : -1;
+    const years = Array.from({ length: oldestYear + 1 }, (_, yearsAgo) => ({
+        yearsAgo, period: yearLabel(yearsAgo), reviews: dated.filter(r => yearOf(r) === yearsAgo),
+    }));
 
-    // Engagement: response rate + review text rate
-    const textRate = reviews.filter(r => r.text && r.text.length > 10).length / reviews.length * 100;
-    const engagement = Math.round((responseRate * 0.5 + textRate * 0.5));
+    if (!recent.length) return { months: [], years, dated: dated.length };
 
-    // Health score
+    // With reviews older than a year the last 12 months are fully covered. Otherwise the
+    // series starts at the first known review: earlier months are unknown, not empty.
+    const reachesBackAYear = oldestYear >= 1;
+    const oldest = reachesBackAYear ? 11 : Math.max(...recent.map(r => r.age!.months));
+    const months: TimelineMonth[] = [];
+    for (let monthsAgo = oldest; monthsAgo >= 0; monthsAgo--) {
+        months.push({
+            monthsAgo,
+            month: monthLabel(monthsAgo, capturedAt),
+            reviews: recent.filter(r => r.age!.months === monthsAgo),
+            incomplete: !reachesBackAYear && monthsAgo === oldest && Boolean(options.isPartial),
+        });
+    }
+    return { months, years, dated: dated.length };
+}
+
+export function completeMonths(timeline: Timeline): TimelineMonth[] {
+    const complete = timeline.months.filter(m => !m.incomplete);
+    return complete.length ? complete : timeline.months;
+}
+
+/** Months with several times the usual volume. Needs half a year to know what is usual. */
+export function findSpikes(timeline: Timeline): (TimelineMonth & { usual: number })[] {
+    const months = completeMonths(timeline);
+    if (months.length < 6) return [];
+    const usual = median(months.map(m => m.reviews.length));
+    return months.filter(m => m.reviews.length >= 10 && m.reviews.length > Math.max(usual, 1) * 3).map(m => ({ ...m, usual }));
+}
+
+export interface RatingShift {
+    direction: 'IMPROVING' | 'DECLINING' | 'STABLE' | 'NOT ENOUGH DATA';
+    recentAverage: number | null;
+    recentCount: number;
+}
+
+/**
+ * Compares the last three months with everything before them. A change counts only when
+ * it is both noticeable (0.2 stars) and larger than what chance produces at that volume.
+ */
+export function ratingShift(reviews: EnrichedReview[], isSelection = false): RatingShift {
+    const dated = reviews.filter(r => r.age !== null);
+    const recent = dated.filter(r => r.age!.months < 3).map(r => r.rating);
+    const earlier = dated.filter(r => r.age!.months >= 3).map(r => r.rating);
+    const recentAverage = recent.length ? mean(recent) : null;
+    if (isSelection || recent.length < 8 || earlier.length < 8) return { direction: 'NOT ENOUGH DATA', recentAverage, recentCount: recent.length };
+
+    const spread = (values: number[]) => { const m = mean(values); return mean(values.map(v => (v - m) ** 2)); };
+    const delta = mean(recent) - mean(earlier);
+    const noise = Math.sqrt(spread(recent) / recent.length + spread(earlier) / earlier.length);
+    const significant = Math.abs(delta) >= 0.2 && Math.abs(delta) > 1.64 * noise;
+    return { direction: !significant ? 'STABLE' : delta > 0 ? 'IMPROVING' : 'DECLINING', recentAverage, recentCount: recent.length };
+}
+
+// ============================================================
+// OVERVIEW
+// ============================================================
+
+export function computeOverview(reviews: EnrichedReview[], context: AnalysisContext): OverviewMetrics {
+    const { counts, total, average: avgRating } = context.stars;
+    const avgSentiment = mean(reviews.map(r => r.sentimentScore));
+    const responseRate = percent(reviews.filter(r => r.responseText).length, reviews.length);
+    const fakePercent = percent(reviews.filter(r => r.fakeScore >= SUSPICIOUS_THRESHOLD).length, reviews.length);
+    const negativeRate = percent(counts[1] + counts[2], total);
+
+    // Stars mapped to the 0-10 recommendation scale: 5★ promoters, 4★ passives, 1-3★ detractors.
+    const nps = Math.round(percent(counts[5] - counts[1] - counts[2] - counts[3], total));
+    // Share of the possible star range that was reached: all 1★ = 0, all 5★ = 100.
+    const csi = Math.round(((avgRating - 1) / 4) * 100);
+    const textRate = percent(reviews.filter(r => r.text && r.text.trim().length > 10).length, reviews.length);
+    const engagement = Math.round(responseRate * 0.5 + textRate * 0.5);
+
     let health = 50;
     health += (avgRating - 3) * 10;
-    health += Math.min(avgSentiment * 15, 12);
+    health += Math.max(-12, Math.min(12, avgSentiment * 15));
     health += Math.min(responseRate / 4, 12);
     health -= fakePercent / 4;
-    health += nps > 0 ? Math.min(nps / 10, 8) : Math.max(nps / 10, -8);
+    health += Math.max(-8, Math.min(8, nps / 10));
     health = Math.max(0, Math.min(100, health));
 
     const strengths: string[] = [];
     const weaknesses: string[] = [];
     const risks: string[] = [];
 
-    if (avgRating >= 4.5) strengths.push('Exceptional average rating');
-    else if (avgRating >= 4.0) strengths.push('Strong average rating');
-    if (responseRate > 80) strengths.push('Excellent response rate');
-    else if (responseRate > 50) strengths.push('Good response rate');
-    if (avgSentiment > 0.15) strengths.push('Highly positive sentiment in reviews');
-    if (fakePercent < 5) strengths.push('Very authentic review base');
-    if (nps > 50) strengths.push('Outstanding Net Promoter Score');
-    if (textRate > 70) strengths.push('High review detail (most reviews have text)');
-
-    if (avgRating < 3.5) weaknesses.push('Below-average rating');
-    if (responseRate < 30) weaknesses.push('Low response rate to reviews');
-    if (avgSentiment < -0.05) weaknesses.push('Overall negative sentiment');
-    if (nps < 0) weaknesses.push('Negative Net Promoter Score');
-    if (textRate < 30) weaknesses.push('Most reviews lack detail (no text)');
-
-    if (fakePercent > 20) risks.push(`${fakePercent.toFixed(0)}% of reviews flagged as potentially fake`);
-    const negRate = reviews.filter(r => r.rating <= 2).length / reviews.length * 100;
-    if (negRate > 20) risks.push(`${negRate.toFixed(0)}% of reviews are 1-2 stars`);
-    const unrespondedNegs = reviews.filter(r => r.rating <= 2 && !r.responseText).length;
-    if (unrespondedNegs > 3) risks.push(`${unrespondedNegs} negative reviews without owner response`);
-
-    // Momentum
-    const monthly = groupByMonth(reviews);
-    const months = Object.keys(monthly).sort();
-    let momentum = 'STABLE';
-    if (months.length >= 6) {
-        const recent = months.slice(-3);
-        const older = months.slice(-6, -3);
-        const recentAvg = recent.reduce((s, m) => s + (monthly[m] || []).reduce((ss: number, r: any) => ss + r.rating, 0) / (monthly[m] || []).length, 0) / recent.length;
-        const olderAvg = older.reduce((s, m) => s + (monthly[m] || []).reduce((ss: number, r: any) => ss + r.rating, 0) / (monthly[m] || []).length, 0) / older.length;
-        if (recentAvg > olderAvg + 0.2) momentum = 'RISING';
-        else if (recentAvg < olderAvg - 0.2) momentum = 'FALLING';
+    if (total >= 10) {
+        if (avgRating >= 4.5) strengths.push(`Excellent average rating (${avgRating.toFixed(2)}★)`);
+        else if (avgRating >= 4.0) strengths.push(`Strong average rating (${avgRating.toFixed(2)}★)`);
+        else if (avgRating < 3.5) weaknesses.push(`Low average rating (${avgRating.toFixed(2)}★)`);
+        if (nps > 50) strengths.push(`Many more promoters than detractors (estimated NPS ${nps})`);
+        else if (nps < 0) weaknesses.push(`More detractors than promoters (estimated NPS ${nps})`);
+        if (negativeRate > 20) risks.push(`${negativeRate.toFixed(0)}% of reviews are 1-2 stars`);
     }
+    if (reviews.length >= 10) {
+        if (responseRate > 80) strengths.push(`Owner replies to ${responseRate.toFixed(0)}% of reviews`);
+        else if (responseRate > 50) strengths.push(`Owner replies to more than half of the reviews (${responseRate.toFixed(0)}%)`);
+        else if (responseRate < 30) weaknesses.push(`Owner replies to only ${responseRate.toFixed(0)}% of reviews`);
+        if (avgSentiment > 0.4) strengths.push('Customers describe the business in clearly positive terms');
+        else if (avgSentiment < -0.05) weaknesses.push('Negative sentiment outweighs positive sentiment');
+        if (textRate > 70) strengths.push(`${textRate.toFixed(0)}% of reviews contain a written comment`);
+        else if (textRate < 30) weaknesses.push(`Only ${textRate.toFixed(0)}% of reviews contain a written comment`);
+        if (fakePercent > 10) risks.push(`${fakePercent.toFixed(0)}% of reviews show several suspicious signals`);
+    }
+    const unresponded = reviews.filter(r => r.rating <= 2 && !r.responseText).length;
+    if (unresponded > 0) risks.push(`${unresponded} negative review${unresponded === 1 ? '' : 's'} without an owner reply`);
+
+    const { direction } = ratingShift(reviews, context.coverage.isSelection);
+    const momentum = { IMPROVING: 'RISING', DECLINING: 'FALLING', STABLE: 'STABLE', 'NOT ENOUGH DATA': 'UNKNOWN' }[direction];
+    if (direction === 'DECLINING') risks.push('Ratings of the last three months are lower than before');
 
     const grade = health >= 90 ? 'A+' : health >= 80 ? 'A' : health >= 70 ? 'B+' :
         health >= 60 ? 'B' : health >= 50 ? 'C' : health >= 40 ? 'D' : 'F';
 
     return {
         healthScore: Math.round(health), totalReviews: reviews.length,
-        averageRating: parseFloat(avgRating.toFixed(2)), ratingMedian: median,
-        sentimentScore: parseFloat(avgSentiment.toFixed(3)),
-        responseRate: parseFloat(responseRate.toFixed(1)),
-        fakeReviewPercentage: parseFloat(fakePercent.toFixed(1)),
+        averageRating: round(avgRating, 2), ratingMedian: medianStars(context.stars),
+        sentimentScore: round(avgSentiment, 3),
+        responseRate: round(responseRate, 1),
+        fakeReviewPercentage: round(fakePercent, 1),
         strengthsSummary: strengths, weaknessesSummary: weaknesses, riskAlerts: risks,
-        gradeLabel: grade, netPromoterScore: nps, customerSatisfactionIndex: csi,
-        reviewAuthenticityScore: authScore, engagementScore: engagement,
+        gradeLabel: context.coverage.confidence === 'LOW' ? `${grade} (low data)` : grade,
+        netPromoterScore: nps, customerSatisfactionIndex: csi,
+        reviewAuthenticityScore: Math.round(100 - fakePercent), engagementScore: engagement,
         reputationMomentum: momentum,
     };
 }
 
-export function computeSentiment(reviews: EnrichedReview[]): SentimentMetrics {
-    const positive = reviews.filter(r => r.sentimentLabel === 'POSITIVE');
-    const negative = reviews.filter(r => r.sentimentLabel === 'NEGATIVE');
-    const neutral = reviews.filter(r => r.sentimentLabel === 'NEUTRAL');
-    const mixed = reviews.filter(r => r.sentimentLabel === 'MIXED');
+function medianStars({ counts, total }: StarSummary): number {
+    const starAt = (position: number) => {
+        let seen = 0;
+        return STARS.find(star => (seen += counts[star]) >= position) ?? 5;
+    };
+    return (starAt(Math.floor((total + 1) / 2)) + starAt(Math.ceil((total + 1) / 2))) / 2;
+}
 
-    const avgPos = positive.length ? positive.reduce((s, r) => s + r.sentimentScore, 0) / positive.length : 0;
-    const avgNeg = negative.length ? negative.reduce((s, r) => s + Math.abs(r.sentimentScore), 0) / negative.length : 0;
+// ============================================================
+// SENTIMENT
+// ============================================================
 
-    const sorted = [...reviews].filter(r => r.text).sort((a, b) => b.sentimentScore - a.sentimentScore);
-    const mostPos = sorted[0] ? { text: sorted[0].text!.substring(0, 300), score: sorted[0].sentimentScore, reviewer: sorted[0].reviewerName } : null;
-    const mostNeg = sorted.length > 0 ? { text: sorted[sorted.length - 1].text?.substring(0, 300) || '', score: sorted[sorted.length - 1].sentimentScore, reviewer: sorted[sorted.length - 1].reviewerName } : null;
+export function computeSentiment(reviews: EnrichedReview[], context: AnalysisContext): SentimentMetrics {
+    const withLabel = (label: string) => reviews.filter(r => r.sentimentLabel === label);
+    const positive = withLabel('POSITIVE');
+    const negative = withLabel('NEGATIVE');
+    const overall = mean(reviews.map(r => r.sentimentScore));
 
-    // Emotion breakdown
-    const emotionCounts: Record<string, number> = {};
-    reviews.forEach(r => {
-        const emotion = r.sentimentResult.emotion;
-        emotionCounts[emotion] = (emotionCounts[emotion] || 0) + 1;
-    });
-    const emotionBreakdown = Object.entries(emotionCounts)
-        .map(([emotion, count]) => ({ emotion, count, percentage: parseFloat((count / reviews.length * 100).toFixed(1)) }))
+    const textReviews = reviews.filter(r => r.text?.trim());
+    const quote = (r?: EnrichedReview) => r ? { text: clip(r.text!, 300), score: r.sentimentScore, reviewer: r.reviewerName } : null;
+    // Prefer a comment with some substance over a one-word review with the same score.
+    const strongest = (pool: EnrichedReview[], sign: number) => [...pool].sort((a, b) =>
+        sign * (b.sentimentScore - a.sentimentScore) || Math.min(b.wordCount, 60) - Math.min(a.wordCount, 60))[0];
+    const mostPositive = strongest(textReviews.filter(r => r.sentimentLabel === 'POSITIVE'), 1);
+    const mostNegative = strongest(textReviews.filter(r => r.sentimentLabel === 'NEGATIVE'), -1);
+
+    const emotionCounts = new Map<string, number>();
+    textReviews.forEach(r => emotionCounts.set(r.sentimentResult.emotion, (emotionCounts.get(r.sentimentResult.emotion) || 0) + 1));
+    const emotionBreakdown = [...emotionCounts]
+        .map(([emotion, count]) => ({ emotion, count, percentage: round(percent(count, textReviews.length), 1) }))
         .sort((a, b) => b.count - a.count);
 
-    // Sentiment by rating
-    const byRating: Record<number, number[]> = {};
-    reviews.forEach(r => {
-        if (!byRating[r.rating]) byRating[r.rating] = [];
-        byRating[r.rating].push(r.sentimentScore);
-    });
-    const sentimentByRating = Object.entries(byRating).map(([rating, scores]) => ({
-        rating: parseInt(rating),
-        avgSentiment: parseFloat((scores.reduce((s, v) => s + v, 0) / scores.length).toFixed(3)),
-    })).sort((a, b) => a.rating - b.rating);
+    const sentimentByRating = [1, 2, 3, 4, 5]
+        .map(rating => ({ rating, scores: reviews.filter(r => r.rating === rating).map(r => r.sentimentScore) }))
+        .filter(({ scores }) => scores.length)
+        .map(({ rating, scores }) => ({ rating, avgSentiment: round(mean(scores), 3) }));
 
-    // Rating-text alignment: how much do ratings match text sentiment?
-    let aligned = 0;
-    const textReviews = reviews.filter(r => r.text && r.text.length > 10);
-    textReviews.forEach(r => {
-        if ((r.rating >= 4 && r.sentimentLabel === 'POSITIVE') ||
-            (r.rating <= 2 && r.sentimentLabel === 'NEGATIVE') ||
-            (r.rating === 3 && (r.sentimentLabel === 'NEUTRAL' || r.sentimentLabel === 'MIXED'))) {
-            aligned++;
-        }
-    });
-    const ratingTextAlignment = textReviews.length ? Math.round(aligned / textReviews.length * 100) : 0;
+    // Judged on the words alone. The label already contains the rating and would agree with itself.
+    const judged = textReviews.filter(r => r.rating !== 3 && Math.abs(r.sentimentResult.textScore) >= 0.2);
+    const agreeing = judged.filter(r => (r.rating >= 4) === (r.sentimentResult.textScore > 0));
 
-    // Sarcasm suspect: positive text + low rating or negative text + high rating
-    const sarcasmSuspect = textReviews.filter(r =>
-        (r.rating >= 4 && r.sentimentLabel === 'NEGATIVE') || (r.rating <= 2 && r.sentimentLabel === 'POSITIVE')
-    ).length;
-
-    // Aspect sentiments aggregate
-    const aspectAgg: Record<string, { positive: number; negative: number; neutral: number }> = {};
-    reviews.forEach(r => {
-        r.sentimentResult.aspects.forEach(a => {
-            if (!aspectAgg[a.aspect]) aspectAgg[a.aspect] = { positive: 0, negative: 0, neutral: 0 };
-            if (a.sentiment === 'positive') aspectAgg[a.aspect].positive++;
-            else if (a.sentiment === 'negative') aspectAgg[a.aspect].negative++;
-            else aspectAgg[a.aspect].neutral++;
-        });
-    });
-    const aspectSentiments = Object.entries(aspectAgg).map(([aspect, data]) => ({ aspect, ...data }));
-
-    // Sentiment trend
-    const monthlyScores = groupByMonth(reviews);
-    const sentimentTrend = Object.entries(monthlyScores).map(([period, revs]) => ({
-        period,
-        score: parseFloat((revs.reduce((s: number, r: any) => s + r.sentimentScore, 0) / revs.length).toFixed(3)),
-    })).sort((a, b) => a.period.localeCompare(b.period));
-
-    return {
-        overallScore: parseFloat((reviews.reduce((s, r) => s + r.sentimentScore, 0) / reviews.length).toFixed(3)),
-        overallLabel: avgPos > avgNeg ? 'POSITIVE' : avgNeg > avgPos ? 'NEGATIVE' : 'NEUTRAL',
-        positiveCount: positive.length, negativeCount: negative.length,
-        neutralCount: neutral.length, mixedCount: mixed.length,
-        averagePositiveIntensity: parseFloat(avgPos.toFixed(3)),
-        averageNegativeIntensity: parseFloat(avgNeg.toFixed(3)),
-        sentimentTrend, mostPositiveReview: mostPos, mostNegativeReview: mostNeg,
-        emotionBreakdown, sentimentByRating,
-        ratingTextAlignment, sarcasmSuspectCount: sarcasmSuspect, aspectSentiments,
-    };
-}
-
-export function computeRatings(reviews: EnrichedReview[]): RatingMetrics {
-    const dist: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
-    reviews.forEach(r => { dist[r.rating] = (dist[r.rating] || 0) + 1; });
-
-    const distribution = [1, 2, 3, 4, 5].map(rating => ({
-        rating, count: dist[rating], percentage: parseFloat((dist[rating] / reviews.length * 100).toFixed(1)),
+    const aspects = new Map<string, { positive: number; negative: number; neutral: number; reviewIndexes: number[] }>();
+    reviews.forEach((r, index) => r.sentimentResult.aspects.forEach(a => {
+        const entry = aspects.get(a.aspect) || { positive: 0, negative: 0, neutral: 0, reviewIndexes: [] };
+        entry[a.sentiment as 'positive' | 'negative' | 'neutral']++;
+        entry.reviewIndexes.push(index);
+        aspects.set(a.aspect, entry);
     }));
-
-    const avg = reviews.reduce((s, r) => s + r.rating, 0) / reviews.length;
-    const variance = reviews.reduce((s, r) => s + Math.pow(r.rating - avg, 2), 0) / reviews.length;
-    const stdDev = Math.sqrt(variance);
-
-    const monthly = groupByMonth(reviews);
-    const ratingTrend = Object.entries(monthly).map(([period, revs]) => ({
-        period,
-        avgRating: parseFloat((revs.reduce((s: number, r: any) => s + r.rating, 0) / revs.length).toFixed(2)),
-        count: revs.length,
-    })).sort((a, b) => a.period.localeCompare(b.period));
-
-    const months = Object.keys(monthly).length || 1;
-    const velocity = reviews.length / months;
-
-    const recentMonths = ratingTrend.slice(-3);
-    const olderMonths = ratingTrend.slice(0, Math.max(1, ratingTrend.length - 3));
-    const recentAvg = recentMonths.length ? recentMonths.reduce((s, m) => s + m.avgRating, 0) / recentMonths.length : avg;
-    const olderAvg = olderMonths.length ? olderMonths.reduce((s, m) => s + m.avgRating, 0) / olderMonths.length : avg;
-    const delta = recentAvg - olderAvg;
-
-    const trend = delta > 0.2 ? 'IMPROVING' : delta < -0.2 ? 'DECLINING' : 'STABLE';
-    const extreme = (dist[1] + dist[5]) / reviews.length;
-
-    const anomalies: { period: string; reason: string }[] = [];
-    ratingTrend.forEach(m => {
-        if (m.count > velocity * 3) anomalies.push({ period: m.period, reason: `Spike: ${m.count} reviews (avg: ${velocity.toFixed(0)})` });
-        if (m.avgRating < avg - 1) anomalies.push({ period: m.period, reason: `Rating drop: ${m.avgRating} (avg: ${avg.toFixed(1)})` });
-    });
-
-    // Recency-weighted rating
-    const now = Date.now();
-    let weightedSum = 0, weightSum = 0;
-    reviews.forEach((r, i) => {
-        const weight = 1 + (i / reviews.length); // newer reviews get more weight
-        weightedSum += r.rating * weight;
-        weightSum += weight;
-    });
-    const weightedRating = weightSum ? weightedSum / weightSum : avg;
-
-    // Bayesian average (IMDB formula): (v/(v+m)) * R + (m/(v+m)) * C
-    const C = 3.5; // prior mean
-    const m = 10;   // minimum votes
-    const v = reviews.length;
-    const R = avg;
-    const bayesian = (v / (v + m)) * R + (m / (v + m)) * C;
-
-    // Rating entropy
-    const probs = distribution.map(d => d.count / reviews.length).filter(p => p > 0);
-    const entropy = -probs.reduce((s, p) => s + p * Math.log2(p), 0);
+    const aspectSentiments = [...aspects]
+        .map(([aspect, data]) => ({ aspect, ...data, reviewIndexes: data.reviewIndexes.slice(0, 40) }))
+        .sort((a, b) => (b.positive + b.negative + b.neutral) - (a.positive + a.negative + a.neutral));
 
     return {
-        distribution, standardDeviation: parseFloat(stdDev.toFixed(2)), ratingTrend,
-        ratingVelocity: parseFloat(velocity.toFixed(1)), improvingOrDeclining: trend,
-        fiveStarRatio: parseFloat((dist[5] / reviews.length * 100).toFixed(1)),
-        oneStarRatio: parseFloat((dist[1] / reviews.length * 100).toFixed(1)),
-        polarizationIndex: parseFloat(extreme.toFixed(2)),
-        recentVsOverallDelta: parseFloat(delta.toFixed(2)), anomalyPeriods: anomalies,
-        weightedRating: parseFloat(weightedRating.toFixed(2)),
-        bayesianAverage: parseFloat(bayesian.toFixed(2)),
-        ratingEntropy: parseFloat(entropy.toFixed(3)),
+        overallScore: round(overall, 3),
+        overallLabel: overall >= 0.12 ? 'POSITIVE' : overall <= -0.12 ? 'NEGATIVE' : 'MIXED',
+        positiveCount: positive.length, negativeCount: negative.length,
+        neutralCount: withLabel('NEUTRAL').length, mixedCount: withLabel('MIXED').length,
+        averagePositiveIntensity: round(mean(positive.map(r => r.sentimentScore)), 3),
+        averageNegativeIntensity: round(mean(negative.map(r => Math.abs(r.sentimentScore))), 3),
+        sentimentTrend: context.timeline.months.filter(m => m.reviews.length)
+            .map(m => ({ period: m.month, score: round(mean(m.reviews.map(r => r.sentimentScore)), 3) })),
+        mostPositiveReview: quote(mostPositive), mostNegativeReview: quote(mostNegative),
+        emotionBreakdown, sentimentByRating,
+        ratingTextAlignment: Math.round(percent(agreeing.length, judged.length)),
+        sarcasmSuspectCount: reviews.filter(contradictsStars).length,
+        aspectSentiments,
+        textReviewCount: textReviews.length,
+        otherLanguageCount: textReviews.filter(r => r.sentimentResult.language === 'other').length,
     };
 }
 
-export function computeResponses(reviews: EnrichedReview[]): ResponseMetrics {
-    const responded = reviews.filter(r => r.responseText);
+// ============================================================
+// RATINGS
+// ============================================================
+
+const PRIOR_MEAN = 3.5;     // cautious starting assumption for a business with few reviews
+const PRIOR_WEIGHT = 10;    // the prior counts as much as this many reviews
+
+export function computeRatings(reviews: EnrichedReview[], context: AnalysisContext): RatingMetrics {
+    const { counts, total, average: avg } = context.stars;
+    const distribution = STARS.map(rating => ({ rating, count: counts[rating], percentage: round(percent(counts[rating], total), 1) }));
+    const stdDev = Math.sqrt(STARS.reduce((sum, star) => sum + counts[star] * (star - avg) ** 2, 0) / total);
+
+    const months = completeMonths(context.timeline);
+    const velocity = mean(months.map(m => m.reviews.length));
+    const ratingTrend = context.timeline.months.filter(m => m.reviews.length)
+        .map(m => ({ period: m.month, avgRating: round(mean(m.reviews.map(r => r.rating)), 2), count: m.reviews.length }));
+
+    const shift = ratingShift(reviews, context.coverage.isSelection);
+    const anomalyPeriods: { period: string; reason: string }[] = [];
+    findSpikes(context.timeline).forEach(m => anomalyPeriods.push({ period: m.month, reason: `Spike: ${m.reviews.length} reviews (usually ${round(m.usual)})` }));
+    ratingTrend.filter(m => m.count >= 5 && m.avgRating < avg - 0.75)
+        .forEach(m => anomalyPeriods.push({ period: m.period, reason: `Rating drop: ${m.avgRating} (average ${avg.toFixed(1)})` }));
+
+    // A review loses half its weight every 12 months.
+    const weights = reviews.map(r => r.age ? 0.5 ** (((r.age.minDays + r.age.maxDays) / 2) / 365.25) : null);
+    const knownWeights = weights.filter((w): w is number => w !== null);
+    const fallback = knownWeights.length ? mean(knownWeights) : 1;
+    const weightSum = weights.reduce<number>((s, w) => s + (w ?? fallback), 0);
+    const weightedRating = reviews.reduce((s, r, i) => s + r.rating * (weights[i] ?? fallback), 0) / weightSum;
+
+    const bayesian = (total * avg + PRIOR_WEIGHT * PRIOR_MEAN) / (total + PRIOR_WEIGHT);
+    const shares = distribution.map(d => d.count / total).filter(p => p > 0);
+    const entropy = Math.max(0, -shares.reduce((s, p) => s + p * Math.log2(p), 0));
+    const low = counts[1] + counts[2];
+    const high = counts[4] + counts[5];
+
+    return {
+        distribution, standardDeviation: round(stdDev, 2), ratingTrend,
+        ratingVelocity: round(velocity, 1), improvingOrDeclining: shift.direction,
+        fiveStarRatio: round(percent(counts[5], total), 1),
+        oneStarRatio: round(percent(counts[1], total), 1),
+        polarizationIndex: round((2 * Math.min(low, high)) / total, 2),
+        recentVsOverallDelta: shift.recentAverage === null ? 0 : round(shift.recentAverage - avg, 2),
+        anomalyPeriods,
+        weightedRating: round(weightedRating, 2),
+        bayesianAverage: round(bayesian, 2),
+        ratingEntropy: round(entropy, 3),
+    };
+}
+
+// ============================================================
+// RESPONSES
+// ============================================================
+
+const EMPATHY = /\b(sorry|apologi[sz]e|apologi[sz]es|apology|apologies|regret|understand|sincerely|disappointed to hear|sad to hear|unfortunate|we hear you|take (this|your|all) [\w ]{0,20}seriously)\b/i;
+const RESOLUTION = /\b(contact us|reach out|call us|email us|e-?mail|get in touch|in touch|follow up|resolve|make (it|this|things) right|refund|compensat\w+|investigat\w+|look into|looking into|address (this|your|the)|addressing|opportunity to|replace|speak with you|discuss)\b/i;
+const DEFENSIVE = /\b(untrue|not true|false (claim|review|accusation|information)|incorrect|inaccurate|never happened|you are wrong|you're wrong|disagree|no record|our records (show|indicate)|fake review|lying|slander|defamat\w+|competitor)\b/i;
+
+export function computeResponses(reviews: EnrichedReview[], context: AnalysisContext): ResponseMetrics {
+    const responded = reviews.filter(r => r.responseText?.trim());
     const negatives = reviews.filter(r => r.rating <= 2);
     const positives = reviews.filter(r => r.rating >= 4);
+    const critical = responded.filter(r => r.rating <= 3);
+    const rate = (pool: EnrichedReview[]) => pool.length ? round(percent(pool.filter(r => r.responseText?.trim()).length, pool.length), 1) : null;
+    const share = (pool: EnrichedReview[], pattern: RegExp) => pool.length ? round(percent(pool.filter(r => pattern.test(r.responseText!)).length, pool.length), 1) : null;
 
-    const responseRate = (responded.length / reviews.length) * 100;
-    const responseRateNeg = negatives.length ? negatives.filter(r => r.responseText).length / negatives.length * 100 : 0;
-    const responseRatePos = positives.length ? positives.filter(r => r.responseText).length / positives.length * 100 : 0;
-    const avgLen = responded.length ? responded.reduce((s, r) => s + (r.responseText?.length || 0), 0) / responded.length : 0;
+    const averageLength = mean(responded.map(r => r.responseText!.length));
+    const templateRate = percent(countTemplated(responded), responded.length);
+    const personalizedRate = percent(responded.filter(mentionsReviewer).length, responded.length);
+    const empathy = share(critical, EMPATHY);
+    const resolution = share(critical, RESOLUTION);
+    const defensive = share(critical, DEFENSIVE);
 
-    // Template detection
-    const responseCounts: Record<string, number> = {};
-    responded.forEach(r => {
-        const normalized = r.responseText?.toLowerCase().trim().substring(0, 100) || '';
-        responseCounts[normalized] = (responseCounts[normalized] || 0) + 1;
-    });
-    const templateCount = Object.values(responseCounts).filter(c => c > 2).reduce((s, c) => s + c, 0);
-    const templateRate = responded.length ? (templateCount / responded.length) * 100 : 0;
+    // Only the parts that can be measured count towards the composite.
+    const parts: [number, number][] = [
+        [personalizedRate, 0.25], [100 - templateRate, 0.25], [Math.min(averageLength / 2, 100), 0.15],
+    ];
+    if (empathy !== null) parts.push([empathy, 0.2]);
+    if (resolution !== null && defensive !== null) parts.push([Math.max(0, resolution - defensive), 0.15]);
+    const quality = responded.length ? parts.reduce((s, [v, w]) => s + v * w, 0) / parts.reduce((s, [, w]) => s + w, 0) : null;
 
-    const empathyWords = ['sorry', 'apologize', 'understand', 'appreciate', 'thank you', 'grateful', 'value', 'care', 'concern', 'improve'];
-    const resolutionWords = ['resolve', 'fix', 'address', 'correct', 'refund', 'replace', 'compensate', 'follow up', 'contact us', 'reach out'];
-    const defensiveWords = ['actually', 'however', 'incorrect', 'wrong', 'false', 'untrue', 'never happened', 'disagree'];
-
-    let empathyCount = 0, resolutionCount = 0, defensiveCount = 0, personalizedCount = 0;
-    responded.forEach(r => {
-        const lower = r.responseText?.toLowerCase() || '';
-        if (empathyWords.some(w => lower.includes(w))) empathyCount++;
-        if (resolutionWords.some(w => lower.includes(w))) resolutionCount++;
-        if (defensiveWords.some(w => lower.includes(w))) defensiveCount++;
-        if (lower.includes(r.reviewerName?.toLowerCase().split(' ')[0] || '___')) personalizedCount++;
-    });
-
-    const empathyScore = responded.length ? (empathyCount / responded.length) * 100 : 0;
-
-    // Response quality composite
-    const qualityScore = Math.round(
-        (empathyScore * 0.3) +
-        (responded.length ? (personalizedCount / responded.length * 100) * 0.2 : 0) +
-        (Math.min(avgLen / 5, 20) * 0.2) +
-        ((100 - templateRate) * 0.15) +
-        ((100 - (responded.length ? defensiveCount / responded.length * 100 : 0)) * 0.15)
-    );
-
-    const respondedByRating = [1, 2, 3, 4, 5].map(rating => {
-        const forRating = reviews.filter(r => r.rating === rating);
-        return { rating, responseRate: forRating.length ? parseFloat((forRating.filter(r => r.responseText).length / forRating.length * 100).toFixed(1)) : 0 };
-    });
-
-    const unrespondedNegs = negatives.filter(r => !r.responseText).slice(0, 10).map(r => ({
-        reviewer: r.reviewerName, text: r.text?.substring(0, 200) || 'No text',
-        rating: r.rating, date: r.publishedDate || 'Unknown',
-    }));
+    const unresponded = negatives.filter(r => !r.responseText?.trim())
+        .sort((a, b) => (a.age?.minDays ?? Infinity) - (b.age?.minDays ?? Infinity) || a.rating - b.rating);
 
     return {
         totalResponses: responded.length,
-        responseRate: parseFloat(responseRate.toFixed(1)),
-        responseRateNegative: parseFloat(responseRateNeg.toFixed(1)),
-        responseRatePositive: parseFloat(responseRatePos.toFixed(1)),
-        averageResponseLength: Math.round(avgLen),
-        templateDetectionRate: parseFloat(templateRate.toFixed(1)),
-        empathyScore: Math.round(empathyScore),
-        resolutionLanguageRate: responded.length ? parseFloat((resolutionCount / responded.length * 100).toFixed(1)) : 0,
-        defensiveLanguageRate: responded.length ? parseFloat((defensiveCount / responded.length * 100).toFixed(1)) : 0,
-        personalizedRate: responded.length ? parseFloat((personalizedCount / responded.length * 100).toFixed(1)) : 0,
-        respondedByRating, unrespondedNegatives: unrespondedNegs,
-        averageResponseTime: 'N/A',
-        responseQualityScore: Math.min(100, Math.max(0, qualityScore)),
+        responseRate: round(percent(responded.length, reviews.length), 1),
+        responseRateNegative: rate(negatives),
+        responseRatePositive: rate(positives),
+        averageResponseLength: Math.round(averageLength),
+        templateDetectionRate: round(templateRate, 1),
+        empathyScore: empathy === null ? null : Math.round(empathy),
+        resolutionLanguageRate: resolution,
+        defensiveLanguageRate: defensive,
+        personalizedRate: round(personalizedRate, 1),
+        respondedByRating: [1, 2, 3, 4, 5].map(rating => {
+            const pool = reviews.filter(r => r.rating === rating);
+            return { rating, responseRate: rate(pool) ?? 0, count: pool.length };
+        }),
+        unrespondedNegatives: unresponded.slice(0, 10).map(r => ({
+            reviewer: r.reviewerName, text: r.text ? clip(r.text, 200) : 'No text',
+            rating: r.rating, date: r.publishedDate || 'Unknown',
+        })),
+        averageResponseTime: estimateResponseTime(responded, context.capturedAt),
+        responseQualityScore: quality === null ? null : Math.round(quality),
+        negativeReviewCount: negatives.length,
     };
 }
 
-// Utility
-export function groupByMonth(reviews: any[]): Record<string, any[]> {
-    const groups: Record<string, any[]> = {};
-    reviews.forEach(r => {
-        const month = parseRelativeDate(r.publishedDate);
-        if (!groups[month]) groups[month] = [];
-        groups[month].push(r);
-    });
-    return groups;
+function mentionsReviewer(review: EnrichedReview): boolean {
+    const names = normalizeReviewText(review.reviewerName).split(' ').filter(n => n.length >= 3);
+    const words = new Set(normalizeReviewText(review.responseText).split(' '));
+    return names.some(n => words.has(n));
 }
 
-export function parseRelativeDate(dateStr?: string): string {
-    if (!dateStr) return 'Unknown';
-    const now = new Date();
-    const lower = dateStr.toLowerCase();
+/** A reply is templated when most of it consists of sentences used in at least three replies. */
+function countTemplated(responded: EnrichedReview[]): number {
+    const replies = responded.map(r => {
+        const names = new Set(normalizeReviewText(r.reviewerName).split(' '));
+        return r.responseText!.split(/[.!?\n]+/)
+            .map(s => normalizeReviewText(s).split(' ').filter(w => w && !names.has(w)).join(' '))
+            .filter(s => s.split(' ').length >= 3);
+    });
+    const usage = new Map<string, number>();
+    replies.forEach(sentences => new Set(sentences).forEach(s => usage.set(s, (usage.get(s) || 0) + 1)));
+    return replies.filter(sentences => {
+        const total = sentences.reduce((n, s) => n + s.length, 0);
+        const reused = sentences.filter(s => usage.get(s)! >= 3).reduce((n, s) => n + s.length, 0);
+        return total > 0 && reused / total >= 0.7;
+    }).length;
+}
 
-    const yearsMatch = lower.match(/(\d+)\s*year/);
-    const monthsMatch = lower.match(/(\d+)\s*month/);
-    const weeksMatch = lower.match(/(\d+)\s*week/);
-    const daysMatch = lower.match(/(\d+)\s*day/);
+/** Median delay from the exact timestamps, or an estimate from the relative dates. */
+function estimateResponseTime(responded: EnrichedReview[], capturedAt: Date): string {
+    const delays = responded
+        .filter(r => r.publishedAt && r.responseAt && !r.publishedAtEstimated)
+        .map(r => (Date.parse(r.responseAt!) - Date.parse(r.publishedAt!)) / DAY_MS)
+        .filter(days => days >= 0);
+    if (delays.length >= 3) return `${describeDelay(median(delays))} (median of ${delays.length} replies)`;
 
-    let targetDate = new Date(now);
+    // Relative dates ("2 weeks ago") only allow an estimate for recent reviews, where
+    // Google still counts in days and weeks.
+    const pairs = responded
+        .map(r => ({ review: r.age, reply: r.age?.edited ? null : parseReviewAge(r.responseDate, capturedAt) }))
+        .filter((p): p is { review: ReviewAge; reply: ReviewAge } => p.review !== null && p.reply !== null && p.reply.minDays <= p.review.maxDays);
 
-    if (lower.includes('a year ago') || lower.includes('1 year ago')) targetDate.setFullYear(now.getFullYear() - 1);
-    else if (yearsMatch) targetDate.setFullYear(now.getFullYear() - parseInt(yearsMatch[1]));
-    else if (lower.includes('a month ago') || lower.includes('1 month ago')) targetDate.setMonth(now.getMonth() - 1);
-    else if (monthsMatch) targetDate.setMonth(now.getMonth() - parseInt(monthsMatch[1]));
-    else if (weeksMatch) targetDate.setDate(now.getDate() - parseInt(weeksMatch[1]) * 7);
-    else if (daysMatch) targetDate.setDate(now.getDate() - parseInt(daysMatch[1]));
-    else if (lower.includes('a week ago')) targetDate.setDate(now.getDate() - 7);
+    const middle = (age: ReviewAge) => (age.minDays + age.maxDays) / 2;
+    const recent = pairs.filter(p => p.review.months === 0 && p.review.precision !== 'year' && p.reply.months === 0);
+    if (recent.length >= 5) {
+        const days = median(recent.map(p => Math.max(0, middle(p.review) - middle(p.reply))));
+        return `${describeDelay(days)} (estimate, ${recent.length} recent replies)`;
+    }
+    const monthly = pairs.filter(p => p.review.precision === 'month');
+    if (monthly.length >= 10) {
+        const samePeriod = percent(monthly.filter(p => p.review.months === p.reply.months).length, monthly.length);
+        return `${samePeriod.toFixed(0)}% within a month (estimate, ${monthly.length} replies)`;
+    }
+    return 'N/A';
+}
 
-    return `${targetDate.getFullYear()}-${String(targetDate.getMonth() + 1).padStart(2, '0')}`;
+function describeDelay(days: number): string {
+    if (days < 1) return 'within a day';
+    const [amount, unit] = days < 14 ? [Math.round(days), 'day'] : days < 60 ? [Math.round(days / 7), 'week'] : [Math.round(days / 30.44), 'month'];
+    return `about ${amount} ${unit}${amount === 1 ? '' : 's'}`;
 }
