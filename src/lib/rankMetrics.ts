@@ -5,8 +5,10 @@
  * A grid point is in one of three states:
  *   ranked        the tracked business is in the results; `rank` is its 1-based organic position
  *   not_found     results were captured and the business is not among them
- *   not_captured  nothing is known: the point failed (`error` is set), or it was stored without a
- *                 single result, which is how older versions recorded a failed point
+ *   not_captured  nothing is known: the point failed and `error` says why
+ *
+ * An empty result list without an error is a captured point where Google has no results. Older
+ * versions stored failed points that way; oldFailedPins.ts gives those an error.
  *
  * Points that were not captured are left out of every figure except `totalPoints` and
  * `failedPoints`. For the captured points:
@@ -43,8 +45,7 @@ export type PointStatus = 'ranked' | 'not_found' | 'not_captured';
 export interface RankPoint {
     rank?: number | null;
     error?: string | null;
-    /** JSON string or parsed list. Leave it out only when `captured` is given. */
-    topResults?: unknown;
+    /** False marks a failed point where its error is not at hand. */
     captured?: boolean;
 }
 
@@ -53,16 +54,8 @@ export function isRank(rank: unknown): rank is number {
 }
 
 export function pointStatus(point: RankPoint): PointStatus {
-    if (point.error) return 'not_captured';
-    if (isRank(point.rank)) return 'ranked';
-    if (point.captured !== undefined) return point.captured ? 'not_found' : 'not_captured';
-    return hasResults(point.topResults) ? 'not_found' : 'not_captured';
-}
-
-function hasResults(topResults: unknown): boolean {
-    if (Array.isArray(topResults)) return topResults.length > 0;
-    if (typeof topResults !== 'string') return false;
-    return !/^\s*(\[\s*\]|null|)\s*$/.test(topResults.slice(0, 32));
+    if (point.error || point.captured === false) return 'not_captured';
+    return isRank(point.rank) ? 'ranked' : 'not_found';
 }
 
 export interface RankSummary {
@@ -164,7 +157,8 @@ export function roundSummary(summary: RankSummary, decimals = 1): RankSummary {
 
 /**
  * Herfindahl-Hirschman index of a list of counts, 0-10000. The app applies it to the number of
- * #1 positions each business holds: 10000 when one business is #1 at every point.
+ * #1 positions each business holds: 10000 when one business is #1 at every point, 0 when Google
+ * has no results at any of them.
  */
 export function herfindahlIndex(counts: number[]): number {
     const total = counts.reduce((sum, n) => sum + n, 0);
@@ -176,7 +170,7 @@ export function herfindahlIndex(counts: number[]): number {
 export const MIN_POINTS_FOR_HHI = 7;
 
 export function concentrationLabel(hhi: number, capturedPoints: number): string {
-    if (capturedPoints === 0) return 'No Data';
+    if (capturedPoints === 0 || hhi === 0) return 'No Data';
     if (capturedPoints < MIN_POINTS_FOR_HHI) return 'Too Few Points';
     if (hhi >= 2500) return 'Highly Concentrated';
     if (hhi >= 1500) return 'Moderately Concentrated';

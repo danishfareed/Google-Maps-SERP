@@ -7,9 +7,10 @@
 import { dispatchWebhook } from './webhookDispatcher';
 import { prisma } from './prisma';
 import { logger } from './logger';
-import { analyzeReviews, analyzeRun, isReview } from './reviewAnalyzer';
+import { analyzeReviews, analyzeRun, isReview, uniqueReviews } from './reviewAnalyzer';
 import type { ReviewAnalysisResult } from './reviewAnalyzerTypes';
 import { carryForward, dateFromRelative, dedupeReviews, type RatingDistribution, type ScrapedReview } from './reviewParse';
+import { describeCount } from './reviewReport';
 import { scrapeGoogleReviews, ReviewScrapeError, type ReviewCollection } from './reviewScraper';
 
 export interface StoredCollection extends ReviewCollection {
@@ -108,7 +109,10 @@ export interface ReviewRun {
     /** Null for reviews saved before runs were recorded. */
     runId: string | null;
     runAt: Date | null;
+    /** Reviews the report of this run is based on. */
     reviewCount: number;
+    /** Stored rows. Versions before 1.10 also saved duplicates and unreadable fragments. */
+    rowCount: number;
 }
 
 /** Dates are epoch milliseconds or text, depending on whether Prisma or raw SQL wrote them. */
@@ -122,17 +126,36 @@ export function parseStoredDate(value: string | null): Date | null {
 
 /** Runs of an analysis, oldest first. */
 export async function listReviewRuns(analysisId: string): Promise<ReviewRun[]> {
-    const rows = await prisma.$queryRaw<{ runId: string | null; runAt: string | null; reviewCount: bigint }[]>`
-        SELECT runId, CAST(MIN(runAt) AS TEXT) AS runAt, COUNT(*) AS reviewCount
+    const rows = await prisma.$queryRaw<{ runId: string | null; runAt: string | null; rowCount: bigint; oldRows: bigint }[]>`
+        SELECT runId, CAST(MIN(runAt) AS TEXT) AS runAt, COUNT(*) AS rowCount, COUNT(*) - COUNT(analysisBlob) AS oldRows
         FROM Review WHERE analysisId = ${analysisId}
         GROUP BY runId ORDER BY runId IS NOT NULL, MIN(runAt) ASC`;
-    return rows.map(r => ({
+    return Promise.all(rows.map(async r => ({
         runId: r.runId,
         // Reviews without a run got their runAt from a later migration, not from the scrape
         runAt: r.runId ? parseStoredDate(r.runAt) : null,
-        reviewCount: Number(r.reviewCount),
-    }));
+        // Runs saved by this version hold every review once
+        reviewCount: r.oldRows ? await countOldRun(analysisId, r.runId) : Number(r.rowCount),
+        rowCount: Number(r.rowCount),
+    })));
 }
+
+// The rows of a saved run never change
+const oldRunCounts = new Map<string, number>();
+
+/** Number of reviews in a run whose rows were saved without cleaning. */
+export async function countOldRun(analysisId: string, runId: string | null): Promise<number> {
+    const key = `${analysisId}|${runId}`;
+    let count = oldRunCounts.get(key);
+    if (count === undefined) {
+        count = uniqueReviews(await loadRunReviews(analysisId, runId, new Date())).length;
+        oldRunCounts.set(key, count);
+    }
+    return count;
+}
+
+/** Id of a run outside the database. Reviews saved before runs were recorded have none of their own. */
+export const runKey = (analysisId: string, runId: string | null): string => runId ?? `${analysisId}-legacy`;
 
 export function reviewExtras(blob: string | null | undefined): Partial<ScrapedReview> {
     if (!blob) return {};
@@ -161,6 +184,7 @@ export async function loadRunReviews(analysisId: string, runId: string | null, s
             review.publishedAtEstimated = review.publishedAt ? true : undefined;
         }
         review.responseAt ??= dateFromRelative(review.responseDate, scrapedAt)?.toISOString();
+        if (!review.carriedOver) review.readAt = scrapedAt.toISOString();
         return review;
     });
 }
@@ -169,8 +193,9 @@ async function loadKnownReviews(analysisId: string, createdAt: Date, total: numb
     let known: ScrapedReview[] = [];
     // Newest first, so later versions of a review win. Older runs only fill gaps.
     for (const run of (await listReviewRuns(analysisId)).reverse()) {
-        const rows = await loadRunReviews(analysisId, run.runId, run.runAt ?? createdAt);
-        known = dedupeReviews([...known, ...rows.filter(isReview)]);
+        const rows = (await loadRunReviews(analysisId, run.runId, run.runAt ?? createdAt)).filter(isReview);
+        // Kept or read back then makes no difference to the next run
+        known = dedupeReviews([...known, ...rows.map(r => ({ ...r, carriedOver: undefined }))]);
         if (total > 0 && known.length >= total) break;
     }
     return known;
@@ -218,7 +243,10 @@ export async function runReviewJob(analysisId: string, controller: AbortControll
 async function scrapeAndStore(analysisId: string, signal: AbortSignal, log: Log) {
     const analysis = await prisma.reviewAnalysis.findUniqueOrThrow({
         where: { id: analysisId },
-        select: { businessUrl: true, businessName: true, placeId: true, createdAt: true, analysisData: true },
+        select: {
+            businessUrl: true, businessName: true, placeId: true, createdAt: true, analysisData: true,
+            totalReviews: true, averageRating: true, currentRunId: true,
+        },
     });
 
     const { business, reviews, collection } = await scrapeGoogleReviews(analysis.businessUrl, log, { signal });
@@ -257,6 +285,20 @@ async function scrapeAndStore(analysisId: string, signal: AbortSignal, log: Log)
     while (taken.has(`${analysisId}-run${n}`)) n++;
     const runId = `${analysisId}-run${n}`;
 
+    const snapshots = readReport(analysis.analysisData).snapshots ?? [];
+    // The record holds Google's figures of the previous run and is about to be overwritten
+    const previous = previousRuns.find(r => r.runId === analysis.currentRunId) ?? previousRuns.at(-1);
+    if (previous && !snapshots.some(s => s.runId === runKey(analysisId, previous.runId))) {
+        snapshots.push({
+            runId: runKey(analysisId, previous.runId),
+            capturedAt: (previous.runAt ?? analysis.createdAt).toISOString(),
+            totalReviews: analysis.totalReviews,
+            averageRating: analysis.averageRating,
+            collected: previous.reviewCount,
+            analyzed: previous.reviewCount,
+            limited: false,
+        });
+    }
     const snapshot: ProfileSnapshot = {
         runId,
         capturedAt: runAt.toISOString(),
@@ -267,7 +309,7 @@ async function scrapeAndStore(analysisId: string, signal: AbortSignal, log: Log)
         analyzed: all.length,
         limited: collection.limited,
     };
-    const saved: StoredReport = { ...report, collection: stored, snapshots: [...(readReport(analysis.analysisData).snapshots ?? []), snapshot] };
+    const saved: StoredReport = { ...report, collection: stored, snapshots: [...snapshots, snapshot] };
 
     const rows = scored.map((r, i) => [
         `${runId}-${i}`, analysisId, runId, runAt.toISOString(),
@@ -321,8 +363,8 @@ async function countNew(analysisId: string, createdAt: Date, fresh: ScrapedRevie
 }
 
 function extrasJson(r: ScrapedReview): string {
-    const { reviewId, publishedAt, publishedAtEstimated, editedAt, responseAt, language, originalText, originalResponse, attachedPhotos, carriedOver } = r;
-    return JSON.stringify({ reviewId, publishedAt, publishedAtEstimated, editedAt, responseAt, language, originalText, originalResponse, attachedPhotos, carriedOver });
+    const { reviewId, publishedAt, publishedAtEstimated, editedAt, responseAt, language, originalText, originalResponse, attachedPhotos, carriedOver, readAt } = r;
+    return JSON.stringify({ reviewId, publishedAt, publishedAtEstimated, editedAt, responseAt, language, originalText, originalResponse, attachedPhotos, carriedOver, readAt });
 }
 
 function readableError(error: any): string {
@@ -388,7 +430,9 @@ export function streamReviewJob(analysisId: string, controller: AbortController,
     void (async () => {
         try {
             const result = await runReviewJob(analysisId, controller, (msg) => stream.log(msg));
-            stream.log(`Analysis complete. The report covers ${result.collectedReviews.toLocaleString('en-US')} of ${result.totalReviews.toLocaleString('en-US')} reviews.`, 'success');
+            const { carriedOver } = result.collection;
+            const parts = carriedOver ? `: ${(result.collectedReviews - carriedOver).toLocaleString('en-US')} read now, ${carriedOver.toLocaleString('en-US')} kept from earlier runs` : '';
+            stream.log(`Analysis complete. The report covers ${describeCount(result.collectedReviews, result.totalReviews, carriedOver)}${parts}.`, 'success');
             stream.complete(result);
         } catch (error: any) {
             stream.log(`Error: ${error.message}`, 'error');

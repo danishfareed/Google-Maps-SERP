@@ -1,6 +1,9 @@
+import type { Scan } from '@prisma/client';
+import { findMissingBrowser } from './browser';
 import { prisma } from './prisma';
 import { logger, pruneLogs } from './logger';
-import { recoverQueue, type EnqueueResult } from './scanQueue';
+import { markOldFailedPins } from './oldFailedPins';
+import { findInterruptedScans, recoverQueue, type EnqueueResult } from './scanQueue';
 import { IDLE_STATUSES, startRun } from './scanRuns';
 
 const TICK_MS = 30_000;
@@ -40,17 +43,28 @@ export function findDueScans(now: Date = new Date()) {
     });
 }
 
+const isDue = (scan: Scan, now: Date) =>
+    RECURRING.includes(scan.frequency) && scan.nextRun !== null && scan.nextRun <= now && IDLE_STATUSES.includes(scan.status);
+
 /**
- * Start the scheduled run of a scan if it is due. The next slot is stored in the
- * same step that claims the run, so the background timer and any open page can
- * all ask at once and exactly one run starts.
+ * Start the scheduled run of a scan if it is due. Without a browser it stays due
+ * ('waiting') and the background timer starts it once there is one.
  */
-export async function triggerScheduledScan(scanId: string, now: Date = new Date()): Promise<EnqueueResult | 'not_due' | 'not_found'> {
+export async function triggerScheduledScan(scanId: string, now: Date = new Date()): Promise<EnqueueResult | 'waiting' | 'not_due' | 'not_found'> {
     const scan = await prisma.scan.findUnique({ where: { id: scanId } });
     if (!scan) return 'not_found';
-    if (!RECURRING.includes(scan.frequency) || !scan.nextRun || scan.nextRun > now || !IDLE_STATUSES.includes(scan.status)) {
-        return 'not_due';
-    }
+    if (!isDue(scan, now)) return 'not_due';
+    if (await isBrowserMissingFor([scan])) return 'waiting';
+    return startDueScan(scanId, now);
+}
+
+/**
+ * The next slot is stored in the same step that claims the run, so the background
+ * timer and any open page can all ask at once and exactly one run starts.
+ */
+async function startDueScan(scanId: string, now: Date): Promise<EnqueueResult | 'not_due'> {
+    const scan = await prisma.scan.findUnique({ where: { id: scanId } });
+    if (!scan || !isDue(scan, now)) return 'not_due';
 
     const started = await startRun(scan, { nextRun: computeNextRun(scan.frequency, scan.nextRun, now) });
     if (!started.ok) return 'duplicate';
@@ -75,13 +89,44 @@ async function assignMissingSlots(now: Date): Promise<void> {
     }
 }
 
+const reportedWaiting = new Set<string>();
+
+/**
+ * Whether scans that start on their own have to wait. Without a browser a run
+ * fails at once and has used up its slot. The desktop app downloads the browser
+ * after its first start and after updates, and shows that itself; anyone else
+ * has to install it and is told so.
+ */
+async function isBrowserMissingFor(scans: Scan[]): Promise<boolean> {
+    if (scans.length === 0) return false;
+    const missing = await findMissingBrowser();
+    if (!missing) {
+        reportedWaiting.clear();
+        return false;
+    }
+
+    for (const scan of scans) {
+        if (reportedWaiting.has(scan.id)) continue;
+        reportedWaiting.add(scan.id);
+        const message = `The scan for "${scan.keyword}" could not start yet. ${missing.message}`;
+        await logger.warn(`[Scheduler] ${message}`, 'SCHEDULER', { scanId: scan.id });
+        if (process.env.GEORANKER_IS_ELECTRON === '1' || await prisma.alert.findFirst({ where: { scanId: scan.id, message } })) continue;
+        await prisma.alert.create({ data: { type: 'SCAN_ERROR', message, scanId: scan.id } });
+    }
+    return true;
+}
+
 /** One round of the scheduler. */
 export async function runSchedulerTick(now: Date = new Date()): Promise<void> {
-    await recoverQueue();
+    await markOldFailedPins();
     await assignMissingSlots(now);
-    for (const scan of await findDueScans(now)) {
-        await triggerScheduledScan(scan.id, now);
-    }
+
+    const interrupted = await findInterruptedScans();
+    const due = await findDueScans(now);
+    if (await isBrowserMissingFor([...interrupted, ...due])) return;
+
+    await recoverQueue();
+    for (const scan of due) await startDueScan(scan.id, now);
 }
 
 const globalForScheduler = globalThis as unknown as { gbpScheduler?: ReturnType<typeof setInterval> };

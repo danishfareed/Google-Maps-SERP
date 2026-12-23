@@ -54,6 +54,8 @@ export interface ReviewAnalysisDetail {
     reviews: (ScrapedReview & { id: string })[];
     runs: ReviewRunInfo[];
     activeRunId: string | null;
+    /** The latest saved run. `totalReviews` and `averageRating` are Google's figures of this run. */
+    currentRunId?: string | null;
     collection: ReviewCollectionInfo | null;
     snapshots?: ProfileSnapshotInfo[];
 }
@@ -73,7 +75,7 @@ export interface ReviewReport {
     id: string;
     businessName: string;
     businessUrl: string;
-    /** Rating and review count shown on the Google profile. */
+    /** Rating and review count the Google profile showed at this run, null when they were not recorded. */
     googleRating: number | null;
     googleTotal: number | null;
     /** Null when this is the first run that recorded the profile. */
@@ -91,12 +93,14 @@ export function buildReviewReport(detail: ReviewAnalysisDetail): ReviewReport {
     const snapshots = detail.snapshots ?? [];
     const position = snapshots.findIndex(s => s.runId === detail.activeRunId);
     const profile = position >= 0 ? snapshots[position] : undefined;
-    const googleRating = profile?.averageRating || detail.averageRating;
+    // The figures on the record itself belong to the latest run and must not be shown for an older one
+    const latest = detail.activeRunId === (detail.currentRunId ?? null) ? detail : undefined;
+    const googleRating = profile?.averageRating || latest?.averageRating || 0;
     const capturedAt = collection?.capturedAt ?? profile?.capturedAt ?? run?.runAt ?? detail.createdAt;
     const { analysis, reviews } = analyzeRun(detail.reviews || [], {
         capturedAt,
         businessName: detail.businessName,
-        totalReviews: collection?.total || profile?.totalReviews || detail.totalReviews,
+        totalReviews: collection?.total || profile?.totalReviews || latest?.totalReviews,
         ratingDistribution: collection?.ratingDistribution ?? profile?.ratingDistribution,
         limited: collection?.limited ?? profile?.limited,
     });
@@ -149,14 +153,58 @@ export function newestFirst(reviews: ReportReview[], capturedAt: string): Report
 }
 
 export const countReviews = (count: number): string => `${count.toLocaleString('en-US')} review${count === 1 ? '' : 's'}`;
+export const longDate = (iso: string): string => new Date(iso).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
 
-/** "1,020 of 1,799 reviews (56.7%)", or just the count when all of them were read. */
+/** "269 of 306 reviews", or just the count when all of them are there. */
+export function describeCount(collected: number, total: number | null | undefined, kept = 0): string {
+    if (!total) return `${countReviews(collected)} (Google's total was not recorded)`;
+    if (total > collected) return `${collected.toLocaleString('en-US')} of ${countReviews(total)}`;
+    if (total === collected) return countReviews(collected);
+    return `${countReviews(collected)} (Google ${kept ? `now shows ${total.toLocaleString('en-US')}, so some have been removed` : `counts ${total.toLocaleString('en-US')}`})`;
+}
+
+/** "1,020 of 1,799 reviews (56.7%)" */
 export function describeBasis(report: ReviewReport): string {
     const { coverage } = report.analysis;
     const collected = coverage?.collected ?? report.reviews.length;
-    if (!coverage?.total || coverage.total <= collected) return countReviews(collected);
-    return `${collected.toLocaleString('en-US')} of ${coverage.total.toLocaleString('en-US')} reviews (${coverage.percentage}%)`;
+    const count = describeCount(collected, coverage?.total, coverage?.kept);
+    return coverage?.total && coverage.total > collected ? `${count} (${coverage.percentage}%)` : count;
 }
+
+/** How many reviews of a report were read in its run and how many come from earlier ones. */
+export function readingCounts({ analysis: { coverage }, reviews }: ReviewReport): { now: number; kept: number } {
+    const kept = coverage?.kept ?? 0;
+    return { now: (coverage?.collected ?? reviews.length) - kept, kept };
+}
+
+/** "read on December 22, 2026", or which part was read then and which part earlier. */
+export function describeReading(report: ReviewReport): string {
+    const { now, kept } = readingCounts(report);
+    const readOn = `read on ${longDate(report.capturedAt)}`;
+    if (!kept) return readOn;
+    const lastRead = describeLastRead(report);
+    return `${now.toLocaleString('en-US')} ${readOn}, ${kept.toLocaleString('en-US')} kept from earlier runs${lastRead && ` (${lastRead})`}`;
+}
+
+/** "last read February 16, 2026", or the range when the kept reviews come from several runs. */
+function describeLastRead({ analysis: { coverage } }: ReviewReport): string {
+    if (!coverage?.keptReadAt) return '';
+    const [oldest, newest] = [coverage.keptReadAt.oldest, coverage.keptReadAt.newest].map(longDate);
+    return oldest === newest ? `last read ${newest}` : `last read between ${oldest} and ${newest}`;
+}
+
+/** What the reply figures are based on; null when every review was read in this run. */
+export function describeReplyBasis(report: ReviewReport): string | null {
+    const { now, kept } = readingCounts(report);
+    if (!kept) return null;
+    const lastRead = describeLastRead(report);
+    const negatives = report.analysis.responses.keptWithoutReply ?? 0;
+    return `Based on the ${countReviews(now)} read on ${longDate(report.capturedAt)}. The other ${kept.toLocaleString('en-US')} ${kept === 1 ? 'was' : 'were'} ${lastRead || 'read in earlier runs'}, and the owner may have replied since.`
+        + (negatives ? ` ${negatives.toLocaleString('en-US')} negative ${negatives === 1 ? 'review' : 'reviews'} among them had no reply at that time.` : '');
+}
+
+/** When the text and the owner reply of a review were last read. Null when an older version did not record it. */
+export const lastReadAt = (review: ScrapedReview, capturedAt: string): string | null => review.carriedOver ? review.readAt ?? null : capturedAt;
 
 /** Figures that depend on when reviews came in; unknown when Google showed only a selection of them. */
 export function reviewFlow({ analysis: { coverage, ratings, temporal } }: ReviewReport): { perMonth: number | null; freshness: number | null; busiestMonth: string | null; weightedRating: number | null } {

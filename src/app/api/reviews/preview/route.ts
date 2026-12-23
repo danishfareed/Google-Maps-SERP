@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { BrowserMissingError } from '@/lib/browser';
 import { logger } from '@/lib/logger';
 import { InvalidBusinessUrlError } from '@/lib/reviewParse';
 import { previewGoogleBusiness, ReviewScrapeError } from '@/lib/reviewScraper';
@@ -18,6 +19,9 @@ export async function POST(req: Request) {
         if (error instanceof ReviewScrapeError) {
             const status = error.code === 'BLOCKED' || error.code === 'OFFLINE' ? 503 : error.code === 'TIMEOUT' ? 504 : 422;
             return NextResponse.json({ error: error.message }, { status });
+        }
+        if (error instanceof BrowserMissingError) {
+            return NextResponse.json({ error: error.message, code: 'BROWSER_MISSING' }, { status: 503 });
         }
         logger.error(`Business preview failed: ${error.message}`, 'REVIEWS');
         return NextResponse.json(

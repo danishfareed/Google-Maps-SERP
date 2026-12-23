@@ -1,5 +1,4 @@
 import { generateGrid, type GridShape } from '@/lib/grid';
-import { normalizeName } from '@/lib/businessIdentity';
 import type { Market, TopResult } from '@/lib/marketAnalysis';
 import { coordKey, pointStatus } from '@/lib/rankMetrics';
 
@@ -102,21 +101,6 @@ export function parseListings(json: string | null | undefined): TopResult[] {
     } catch {
         return [];
     }
-}
-
-/**
- * The listings whose ranks a scan reports, when they are not simply the business it tracks.
- * Without a Google ID a scan goes by name, and older versions accepted names that only looked alike.
- */
-export function doubtfulMatches(points: Array<Pick<ReportPoint, 'rank' | 'targetName'>>, target: ScanTarget): Array<{ name: string; pins: number }> {
-    if (target.placeId?.trim() || !target.businessName?.trim()) return [];
-    const pinsByName = new Map<string, number>();
-    for (const { rank, targetName } of points) {
-        if (rank !== null && targetName) pinsByName.set(targetName, (pinsByName.get(targetName) ?? 0) + 1);
-    }
-    const tracked = normalizeName(target.businessName);
-    if ([...pinsByName.keys()].every(name => normalizeName(name) === tracked)) return [];
-    return [...pinsByName].map(([name, pins]) => ({ name, pins })).sort((a, b) => b.pins - a.pins);
 }
 
 /**

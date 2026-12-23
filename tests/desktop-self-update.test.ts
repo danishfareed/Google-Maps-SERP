@@ -4,16 +4,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { canSelfUpdate, runSelfUpdate } from '../src/lib/selfUpdate';
-import { isForwardedFromElsewhere, isLoopbackHost, rejectionReason } from '../src/lib/requestGuard';
+import { NextRequest } from 'next/server';
+import { isForwardedFromElsewhere, isKnownHost, isLoopbackHost, rejectionReason } from '../src/lib/requestGuard';
+import { config, proxy } from '../src/proxy';
 
 describe('rejectionReason', () => {
-    const check = (headers: Record<string, string>, desktop = false) => rejectionReason(new Headers(headers), { desktop });
+    const check = (headers: Record<string, string>) => rejectionReason(new Headers(headers));
 
     it('allows the app itself and programs without browser headers', () => {
         expect(check({ host: 'localhost:3000' })).toBeNull();
         expect(check({ host: 'localhost:3000', origin: 'http://localhost:3000' })).toBeNull();
         expect(check({ host: '192.168.1.5:3000', origin: 'http://192.168.1.5:3000' })).toBeNull();
-        expect(check({ host: '127.0.0.1:47811', origin: 'http://127.0.0.1:47811' }, true)).toBeNull();
+        expect(check({ host: '127.0.0.1:47811', origin: 'http://127.0.0.1:47811' })).toBeNull();
         expect(check({ host: 'internal:3000', 'x-forwarded-host': 'seo.example.com', origin: 'https://seo.example.com' })).toBeNull();
         expect(check({ host: 'localhost:3000', 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate' })).toBeNull();
     });
@@ -25,8 +27,43 @@ describe('rejectionReason', () => {
         expect(check({ host: 'localhost:3000', 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'no-cors' })).toBeTruthy();
     });
 
-    it('refuses a foreign name for the desktop app', () => {
-        expect(check({ host: 'evil.com:47811', origin: 'http://evil.com:47811' }, true)).toBeTruthy();
+});
+
+describe('proxy', () => {
+    afterEach(() => vi.unstubAllEnvs());
+    const status = (url: string, host: string, headers = {}) => proxy(new NextRequest(url, { headers: { host, ...headers } })).status;
+
+    it.each(['/', '/reports', '/scans/abc', '/api/scans'])('answers %s only under a known name', (page) => {
+        const url = `http://127.0.0.1:3000${page}`;
+        for (const desktop of ['1', '']) {
+            vi.stubEnv('GEORANKER_IS_ELECTRON', desktop);
+            expect(status(url, '127.0.0.1:47811')).toBe(200);
+            expect(status(url, 'evil.com:47811')).toBe(403);
+            expect(status(url, '192.168.1.5.evil.com')).toBe(403);
+        }
+        vi.stubEnv('GBP_ALLOWED_HOSTS', 'other.example.com, seo.example.com');
+        expect(status(url, 'seo.example.com')).toBe(200);
+        expect(status(url, 'evil.example.com')).toBe(403);
+    });
+
+    it('checks the origin of API requests only', () => {
+        const other = { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'no-cors' };
+        expect(status('http://localhost:3000/api/scans', 'localhost:3000', other)).toBe(403);
+        expect(status('http://localhost:3000/scans', 'localhost:3000', other)).toBe(200);
+    });
+
+    it('covers pages and API routes, not program files', () => {
+        const covered = (path: string) => new RegExp(`^${config.matcher}$`).test(path);
+        for (const path of ['/', '/reports', '/scans/x', '/api/scans', '/releases.json']) expect(covered(path), path).toBe(true);
+        for (const path of ['/_next/static/a.js', '/icons/icon-192.png', '/manifest.json']) expect(covered(path), path).toBe(false);
+    });
+
+    it('allows addresses and local names when run from source, but only this computer for the desktop app', () => {
+        for (const host of ['192.168.1.5:3000', '[fe80::1]:3000', 'my-pc:3000', 'my-pc.local']) {
+            expect(isKnownHost(host, { desktop: false }), host).toBe(true);
+            expect(isKnownHost(host, { desktop: true }), host).toBe(false);
+        }
+        expect(isKnownHost(null, { desktop: false })).toBe(false);
     });
 });
 

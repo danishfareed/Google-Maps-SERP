@@ -112,6 +112,10 @@ function serveMaps(context: BrowserContext): Parameters<BrowserContext['route']>
         if (name(url.pathname) === 'hang') return;
         if (name(url.pathname) === 'offline') return route.abort('internetdisconnected');
         if (url.pathname.startsWith('/maps/search')) return route.fulfill({ contentType: 'text/html', body: '<title>coffee - Google Maps</title><div role="feed"><a href="https://www.google.com/maps/place/a">A</a><a href="https://www.google.com/maps/place/b">B</a></div>' });
+        // A removed business: Google rewrites the link to a map view with an empty panel
+        if (name(url.pathname) === 'removed') return route.fulfill({ contentType: 'text/html', body: '<h1 class="DUwDvf"></h1><script>history.replaceState(null, "", "/maps/place//@37.0625,-95.677068,4z?hl=en")</script>' });
+        // A valid link without a name: the empty panel fills a moment later
+        if (url.pathname.startsWith('/maps/place//data=')) return route.fulfill({ contentType: 'text/html; charset=utf-8', body: placePage('full', SCENARIOS.full).replace('>full</h1>', '></h1><script>setTimeout(() => { document.querySelector("h1").textContent = "full"; }, 1200)</script>').replace('role="tab"', 'role="none"') });
         const scenario = SCENARIOS[name(url.pathname)];
         if (scenario) return route.fulfill({ contentType: 'text/html; charset=utf-8', body: placePage(name(url.pathname), scenario) });
         return route.fulfill({ status: 204 });
@@ -167,6 +171,16 @@ describe('scrapeGoogleReviews in a browser', { concurrent: true, skip: !browserA
         [link('offline'), /Check your internet connection/],
     ])('explains why %s cannot be analyzed', async (url, message) => {
         await expect(scrapeGoogleReviews(url)).rejects.toThrow(message);
+    });
+
+    it('notices at once that a business was removed from Google Maps', async () => {
+        const started = Date.now();
+        await expect(scrapeGoogleReviews(link('removed'))).rejects.toThrow('Google Maps could not find a business at this link.');
+        expect(Date.now() - started).toBeLessThan(15_000);
+    });
+
+    it('does not give up on a valid link without a name', async () => {
+        expect(await previewGoogleBusiness('https://www.google.com/maps/place//data=!4m2!3m1!1s0x1:0x2')).toMatchObject({ name: 'full', totalReviews: 47 });
     });
 
     it('stops promptly when cancelled', async () => {

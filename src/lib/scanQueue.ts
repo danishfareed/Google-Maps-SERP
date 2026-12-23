@@ -1,3 +1,4 @@
+import type { Scan } from '@prisma/client';
 import { runScan } from './scanner';
 import { prisma } from './prisma';
 import { logger } from './logger';
@@ -133,29 +134,46 @@ export function getQueueStatus() {
 }
 
 /**
- * Pick up scans that a crash or quit left RUNNING or PENDING.
- *
- * Recent ones continue where they stopped: points already captured are kept.
- * Runs interrupted more than a day ago are marked FAILED with an explanation,
- * because mixing old and new positions in one run would be misleading.
+ * Pick up scans that a crash or quit left RUNNING or PENDING. They continue where
+ * they stopped: points already captured are kept.
  *
  * Runs once per process and never touches scans this process is working on.
  */
 export function recoverQueue(): Promise<{ recovered: number }> {
-    state.recovery ??= recoverFromDatabase().catch(error => {
+    state.recovery ??= continueInterruptedScans().catch(error => {
         state.recovery = null; // allow another attempt, e.g. once the database is ready
         throw error;
     });
     return state.recovery;
 }
 
-async function recoverFromDatabase(): Promise<{ recovered: number }> {
+/** Interrupted scans that recoverQueue() has still to start. */
+export async function findInterruptedScans(): Promise<Scan[]> {
+    return state.recovery ? [] : settleInterruptedScans();
+}
+
+async function continueInterruptedScans(): Promise<{ recovered: number }> {
+    let recovered = 0;
+    for (const scan of await settleInterruptedScans()) {
+        const result = enqueueScan(scan.id);
+        if (result !== 'duplicate') recovered++;
+        await logger.info(`[Queue] Continuing interrupted scan ${scan.id} ("${scan.keyword}"): ${result}`, 'QUEUE', { scanId: scan.id });
+    }
+    return { recovered };
+}
+
+/**
+ * Give interrupted scans the status they really have: PENDING, or FAILED with an
+ * explanation when the interruption was more than a day ago, because mixing old
+ * and new positions in one run would be misleading. Returns the PENDING ones.
+ */
+async function settleInterruptedScans(): Promise<Scan[]> {
     const unfinished = (await prisma.scan.findMany({
         where: { status: { in: ['RUNNING', 'PENDING'] } },
         orderBy: { createdAt: 'asc' },
     })).filter(scan => !isScanActive(scan.id) && !isScanQueued(scan.id));
 
-    let recovered = 0;
+    const waiting: Scan[] = [];
     for (const scan of unfinished) {
         const lastPoint = scan.currentRunId
             ? await prisma.result.findFirst({
@@ -167,25 +185,22 @@ async function recoverFromDatabase(): Promise<{ recovered: number }> {
         const lastActive = (lastPoint?.capturedAt ?? runStartedAt(scan.currentRunId) ?? scan.createdAt).getTime();
         const where = { id: scan.id, status: scan.status, currentRunId: scan.currentRunId };
 
-        if (Date.now() - lastActive > MAX_RESUME_AGE_MS) {
-            const failed = await prisma.scan.updateMany({ where, data: { status: 'FAILED' } });
-            if (failed.count === 0) continue;
-            await prisma.alert.create({
-                data: {
-                    type: 'SCAN_ERROR',
-                    message: `The scan for "${scan.keyword}" was interrupted when the app closed and never finished. Run it again to get current rankings.`,
-                    scanId: scan.id,
-                },
-            });
-            await logger.warn(`[Queue] Scan ${scan.id} was interrupted on ${new Date(lastActive).toISOString()}; marked FAILED.`, 'QUEUE', { scanId: scan.id });
+        if (Date.now() - lastActive <= MAX_RESUME_AGE_MS) {
+            const reset = await prisma.scan.updateMany({ where, data: { status: 'PENDING' } });
+            if (reset.count > 0) waiting.push(scan);
             continue;
         }
 
-        const reset = await prisma.scan.updateMany({ where, data: { status: 'PENDING' } });
-        if (reset.count === 0) continue;
-        const result = enqueueScan(scan.id);
-        if (result !== 'duplicate') recovered++;
-        await logger.info(`[Queue] Continuing interrupted scan ${scan.id} ("${scan.keyword}"): ${result}`, 'QUEUE', { scanId: scan.id });
+        const failed = await prisma.scan.updateMany({ where, data: { status: 'FAILED' } });
+        if (failed.count === 0) continue;
+        await prisma.alert.create({
+            data: {
+                type: 'SCAN_ERROR',
+                message: `The scan for "${scan.keyword}" was interrupted when the app closed and never finished. Run it again to get current rankings.`,
+                scanId: scan.id,
+            },
+        });
+        await logger.warn(`[Queue] Scan ${scan.id} was interrupted on ${new Date(lastActive).toISOString()}; marked FAILED.`, 'QUEUE', { scanId: scan.id });
     }
-    return { recovered };
+    return waiting;
 }

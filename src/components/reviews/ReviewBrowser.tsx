@@ -4,7 +4,7 @@ import { useMemo, useState } from 'react';
 import { ChevronDown, Flag, MessageCircle, MessageSquareText, PenTool, Search, X } from 'lucide-react';
 import { CopyButton } from '@/components/scans/CopyButton';
 import { draftReplies } from '@/lib/reviewReplies';
-import { countReviews, newestFirst, type ReportReview } from '@/lib/reviewReport';
+import { countReviews, longDate, newestFirst, type ReportReview } from '@/lib/reviewReport';
 import { ReviewerName, Section, SentimentBadge, Stars } from './parts';
 
 export interface ReviewFilter {
@@ -58,10 +58,13 @@ export function ReviewBrowser({ reviews, capturedAt, businessName, filter, onFil
             && (filter.state !== 'answered' || Boolean(r.responseText))
             && (filter.state !== 'flagged' || r.isLikelyFake)
             && (filter.state !== 'text' || Boolean(r.text))
+            && (filter.state !== 'now' || !r.carriedOver)
+            && (filter.state !== 'kept' || Boolean(r.carriedOver))
             && matches(r));
     }, [sorted, filter]);
 
     const change = (part: Partial<ReviewFilter>) => { setVisible(PAGE); onFilter({ ...filter, ...part }); };
+    const anyKept = reviews.some(r => r.carriedOver);
     const active = filter.text || filter.rating !== null || filter.sentiment || filter.state;
 
     return (
@@ -91,10 +94,12 @@ export function ReviewBrowser({ reviews, capturedAt, businessName, filter, onFil
                 </select>
                 <select aria-label="Filter by state" value={filter.state} onChange={e => change({ state: e.target.value })} className={SELECT}>
                     <option value="">All reviews</option>
-                    <option value="unanswered">Without a reply</option>
+                    <option value="unanswered">Without a reply{anyKept ? ' when last read' : ''}</option>
                     <option value="answered">With a reply</option>
                     <option value="text">With text</option>
                     <option value="flagged">Flagged</option>
+                    {anyKept && <option value="now">Read in this run</option>}
+                    {anyKept && <option value="kept">Kept from earlier runs</option>}
                 </select>
                 <select aria-label="Sort reviews" value={order} onChange={e => setOrder(e.target.value as Order)} className={SELECT}>
                     <option value="newest">Newest first</option>
@@ -151,6 +156,7 @@ function ReviewCard({ review: r, businessName }: { review: ReportReview; busines
                     <div className="min-w-0">
                         <ReviewerName review={r} />
                         <p className="text-[11px] text-gray-500">{details}</p>
+                        {r.carriedOver && <p className="text-[11px] text-amber-800">Kept from an earlier run{r.readAt && `, last read ${longDate(r.readAt)}`}{!r.responseText && '. No owner reply at that time.'}</p>}
                     </div>
                 </div>
                 <div className="flex items-center gap-2">

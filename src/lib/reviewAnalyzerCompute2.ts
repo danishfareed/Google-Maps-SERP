@@ -11,7 +11,7 @@ import {
 } from './reviewAnalyzerTypes';
 import {
     AnalysisContext, EnrichedReview, SUSPICIOUS_THRESHOLD, clip, completeMonths, findCopiedTexts, findSpikes,
-    mean, median, normalizeReviewText, percent, reviewerKey, round
+    mean, median, normalizeReviewText, percent, readNow, reviewerKey, round
 } from './reviewAnalyzerCompute';
 import { draftReplies } from './reviewReplies';
 
@@ -394,7 +394,8 @@ export function computeActions(reviews: EnrichedReview[], metrics: Omit<ReviewAn
     const { overview, responses, ratings, legitimacy, content, temporal, sentiment } = metrics;
     const total = reviews.length;
 
-    const negatives = reviews.filter(r => r.rating <= 2);
+    const current = readNow(reviews);
+    const negatives = current.filter(r => r.rating <= 2);
     const unanswered = negatives.filter(r => !r.responseText).length;
     if (unanswered > 0) {
         const low = (responses.responseRateNegative ?? 100) < 50;
@@ -407,11 +408,15 @@ export function computeActions(reviews: EnrichedReview[], metrics: Omit<ReviewAn
         if (low) actions.push({ action: 'Check for new reviews every day', priority: 'HIGH', impact: 'A quick reply can win a customer back and shows readers that you care' });
     }
 
+    if (responses.keptWithoutReply) {
+        quickWins.push(`Check on Google whether ${responses.keptWithoutReply === 1 ? 'the older negative review that had no reply when it was last read is' : `the ${responses.keptWithoutReply} older negative reviews that had no reply when they were last read are`} still unanswered`);
+    }
+
     if (responses.totalResponses >= 10 && responses.templateDetectionRate > 30) {
         issues.push({ issue: 'Many identical replies', severity: 'MEDIUM', evidence: `${responses.templateDetectionRate}% of replies reuse the same sentences`, suggestion: 'Mention something specific from each review in your reply.' });
         quickWins.push('Vary the standard reply and refer to what the reviewer wrote');
     }
-    if ((responses.defensiveLanguageRate ?? 0) > 20 && reviews.filter(r => r.rating <= 3 && r.responseText).length >= 5) {
+    if ((responses.defensiveLanguageRate ?? 0) > 20 && current.filter(r => r.rating <= 3 && r.responseText).length >= 5) {
         issues.push({ issue: 'Defensive tone in replies to critics', severity: 'HIGH', evidence: `${responses.defensiveLanguageRate}% of replies to 1-3 star reviews dispute the review`, suggestion: 'Acknowledge the experience first and move the factual discussion to a private channel.' });
     }
 
@@ -439,7 +444,7 @@ export function computeActions(reviews: EnrichedReview[], metrics: Omit<ReviewAn
         longTerm.push(`Track how often "${topComplaint.theme}" is criticised from one run to the next`);
     }
 
-    if (total >= 10 && overview.responseRate < 50) actions.push({ action: 'Reply to every review', priority: 'HIGH', impact: 'Shows potential customers that the business listens' });
+    if (current.length >= 10 && overview.responseRate < 50) actions.push({ action: 'Reply to every review', priority: 'HIGH', impact: 'Shows potential customers that the business listens' });
     if (sentiment.sarcasmSuspectCount > 0) {
         quickWins.push(`Read the ${sentiment.sarcasmSuspectCount} review${sentiment.sarcasmSuspectCount === 1 ? '' : 's'} whose text contradicts the stars: customers sometimes pick the wrong rating and can correct it`);
     }
@@ -486,12 +491,13 @@ function sortBySeverity<T extends { severity: string }>(issues: T[]): T[] {
 export function computeCompetitive(overview: OverviewMetrics, context: AnalysisContext): CompetitiveMetrics {
     const starsKnown = context.stars.total >= 10;
     const reviewsKnown = context.coverage.collected >= 10;
+    const repliesKnown = context.coverage.collected - (context.coverage.kept ?? 0) >= 10;
     const targets: [string, number, number, boolean][] = [
         ['Average Rating', overview.averageRating, 4.2, starsKnown],
-        ['Response Rate', overview.responseRate, 80, reviewsKnown],
+        ['Response Rate', overview.responseRate, 80, repliesKnown],
         ['Review Authenticity', overview.reviewAuthenticityScore, 90, reviewsKnown],
         ['Net Promoter Score', overview.netPromoterScore, 50, starsKnown],
-        ['Engagement Score', overview.engagementScore, 60, reviewsKnown],
+        ['Engagement Score', overview.engagementScore, 60, repliesKnown],
     ];
     const industryBenchmark = targets.filter(([, , , known]) => known).map(([metric, yours, benchmark]) => ({ metric, yours, benchmark, verdict: yours >= benchmark ? 'On target' : 'Below target' }));
     return {

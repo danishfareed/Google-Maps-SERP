@@ -7,7 +7,7 @@ import {
     ShieldCheck, Sparkles, Star, Target, ThumbsDown, ThumbsUp, TrendingDown, TrendingUp, Trophy, UserCheck, UserX, Users, Zap
 } from 'lucide-react';
 import { CopyButton } from '@/components/scans/CopyButton';
-import { countReviews, formatPercent, formatSigned, reviewFlow, type ReportReview, type ReviewReport } from '@/lib/reviewReport';
+import { countReviews, describeReplyBasis, formatPercent, formatSigned, readingCounts, reviewFlow, type ReportReview, type ReviewReport } from '@/lib/reviewReport';
 import { NO_FILTER, ReviewBrowser, type ReviewFilter } from './ReviewBrowser';
 import { Section, SentimentBadge, SourceReviews, Stars, StatCard, type Tone } from './parts';
 
@@ -27,6 +27,7 @@ export function ReviewReportView({ report }: { report: ReviewReport }) {
     const { overview, sentiment, ratings, responses, legitimacy, content, temporal, actions, competitive, coverage } = analysis;
 
     const flow = reviewFlow(report);
+    const { now, kept } = readingCounts(report);
     const pick = (indexes: number[] = []): ReportReview[] => indexes.map(i => reviews[i]).filter(Boolean);
     const show = (part: Partial<ReviewFilter>) => {
         setFilter({ ...NO_FILTER, ...part });
@@ -46,7 +47,7 @@ export function ReviewReportView({ report }: { report: ReviewReport }) {
             <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
                 <StatCard icon={<Gauge className={ICON} />} label="Health Score" value={`${overview.healthScore} (${overview.gradeLabel})`} tone={overview.healthScore >= 80 ? 'green' : overview.healthScore >= 60 ? 'amber' : 'red'} hint="Combines rating, sentiment, reply rate, authenticity and promoters" />
                 <StatCard icon={<Star className={ICON} />} label="Average Rating" value={overview.averageRating.toFixed(2)} tone="amber" hint={coverage?.ratingSource === 'google' ? "From Google's star counts for all reviews" : 'Average of the collected reviews'} />
-                <StatCard icon={<MessageCircle className={ICON} />} label="Response Rate" value={formatPercent(overview.responseRate)} tone={good(overview.responseRate > 50)} hint="Share of reviews with an owner reply" />
+                <StatCard icon={<MessageCircle className={ICON} />} label="Response Rate" value={formatPercent(overview.responseRate) + (kept ? ` of ${now}` : '')} tone={good(overview.responseRate > 50)} hint={kept ? `Share of the ${countReviews(now)} read in this run that have an owner reply` : 'Share of reviews with an owner reply'} />
                 <StatCard icon={<BrainCircuit className={ICON} />} label="Sentiment" value={formatSigned(overview.sentimentScore)} tone={good(overview.sentimentScore > 0)} hint="Average sentiment from -1 (negative) to +1 (positive)" />
                 <StatCard icon={<TrendingUp className={ICON} />} label="Momentum" value={overview.reputationMomentum} tone={overview.reputationMomentum === 'RISING' ? 'green' : overview.reputationMomentum === 'FALLING' ? 'red' : 'gray'} hint="Ratings of the last three months compared with before" />
                 <StatCard icon={<Flag className={ICON} />} label="Reviews to Check" value={legitimacy.totalSuspicious} tone={good(overview.fakeReviewPercentage <= 10)} hint="Reviews with several suspicious signals" />
@@ -249,9 +250,9 @@ export function ReviewReportView({ report }: { report: ReviewReport }) {
             </Section>
 
             {/* ==================== OWNER REPLIES ==================== */}
-            <Section id="replies" title="Owner Replies" icon={<MessageSquareText className="w-4 h-4 text-blue-500" />}>
+            <Section id="replies" title="Owner Replies" icon={<MessageSquareText className="w-4 h-4 text-blue-500" />} note={describeReplyBasis(report) ?? undefined}>
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                    <StatCard icon={<MessageCircle className={ICON} />} label="Response Rate" value={formatPercent(responses.responseRate)} tone={good(responses.responseRate > 50)} />
+                    <StatCard icon={<MessageCircle className={ICON} />} label="Response Rate" value={formatPercent(responses.responseRate) + (kept ? ` of ${now}` : '')} tone={good(responses.responseRate > 50)} />
                     <StatCard icon={<ShieldAlert className={ICON} />} label="Reply to 1-2★" value={formatPercent(responses.responseRateNegative)} tone={responses.responseRateNegative === null ? 'gray' : good(responses.responseRateNegative > 80)} hint="Share of negative reviews with a reply" />
                     <StatCard icon={<Clock className={ICON} />} label="Response Time" value={responseTime} tone="blue" hint={responseTimeBasis ? `Basis: ${responseTimeBasis}` : 'Not enough dated replies'} />
                     <StatCard icon={<Award className={ICON} />} label="Reply Quality" value={responses.responseQualityScore === null ? 'N/A' : `${responses.responseQualityScore}/100`} tone={responses.responseQualityScore === null ? 'gray' : good(responses.responseQualityScore > 60, 'amber')} hint="Personal, varied, long enough, and understanding towards critics" />
@@ -260,8 +261,8 @@ export function ReviewReportView({ report }: { report: ReviewReport }) {
                     <StatCard icon={<Heart className={ICON} />} label="Empathy to Critics" value={formatPercent(responses.empathyScore)} tone={responses.empathyScore === null ? 'gray' : good(responses.empathyScore > 50, 'amber')} hint="Share of replies to 1-3 star reviews that apologise or acknowledge the problem" />
                     <StatCard icon={<Shield className={ICON} />} label="Defensive Tone" value={formatPercent(responses.defensiveLanguageRate)} tone={responses.defensiveLanguageRate === null ? 'gray' : good(responses.defensiveLanguageRate <= 20)} hint="Share of replies to 1-3 star reviews that dispute the review" />
                 </div>
-                {responses.unrespondedNegatives.length > 0 && (
-                    <button onClick={() => show({ state: 'unanswered' })} className="mt-4 text-xs font-semibold text-violet-700 hover:text-violet-900">Show all reviews without a reply</button>
+                {(responses.unrespondedNegatives.length > 0 || Boolean(responses.keptWithoutReply)) && (
+                    <button onClick={() => show({ state: 'unanswered' })} className="mt-4 text-xs font-semibold text-violet-700 hover:text-violet-900">Show all reviews without a reply{kept ? ' when last read' : ''}</button>
                 )}
             </Section>
 

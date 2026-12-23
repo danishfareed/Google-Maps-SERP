@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { applySchema, isDamagedDatabaseError, TABLES_SQL } from '../electron/db-schema';
-import { backupDatabase, copyDatabase, listBackups, restoreBackup } from '../electron/db-backup';
+import { backupDatabase, copyDatabase, findDamage, findGoodBackup, listBackups, restoreBackup } from '../electron/db-backup';
 import type { SqliteConstructor, SqliteDatabase } from '../electron/sqlite-types';
 
 const Database: SqliteConstructor = createRequire(import.meta.url)('better-sqlite3');
@@ -209,5 +209,62 @@ describe('backups', () => {
         applySchema(restored);
         expect(restored.prepare('SELECT COUNT(*) AS n FROM "Result"').get()).toEqual({ n: 9 });
         expect(fs.readFileSync(kept, 'utf8')).toContain('not a database');
+    });
+
+    describe('of a damaged database', () => {
+        const PAGE = 4096;
+        let backups: string;
+        let good: string;
+
+        /** A database of many pages with one good backup, then damage at the given places. */
+        async function damage(...offsets: number[]) {
+            const db = openDb();
+            db.exec(INIT);
+            addRows(db);
+            const insert = db.prepare(`INSERT INTO "Result" ("id", "scanId", "lat", "lng", "topResults") VALUES (?, 's1', 1, 1, ?)`);
+            db.exec('BEGIN');
+            for (let i = 0; i < 300; i++) insert.run(`many${i}`, 'x'.repeat(2000));
+            db.exec('COMMIT');
+            backups = path.join(dir, 'backups');
+            good = (await backupDatabase(dbPath, backups, '1.0.0'))!;
+            open.splice(0).forEach((d) => d.close());
+
+            const file = fs.openSync(dbPath, 'r+');
+            for (const offset of offsets) fs.writeSync(file, Buffer.alloc(PAGE, 0xa5), 0, PAGE, offset);
+            fs.closeSync(file);
+        }
+
+        it.each([
+            ['the first page', [100]],
+            ['pages with rows', [40 * PAGE, 60 * PAGE, 80 * PAGE]],
+        ])('are refused and cost no good backup (%s)', async (_, offsets) => {
+            await damage(...offsets);
+            for (let start = 0; start < 7; start++) {
+                const error = await backupDatabase(dbPath, backups, '2.0.0').catch((err) => err);
+                expect(isDamagedDatabaseError(error)).toBe(true);
+            }
+            expect(fs.readdirSync(backups)).toEqual([path.basename(good)]);
+        });
+
+        it('are skipped when a backup is needed', async () => {
+            await damage(100);
+            // Kept by a version that did not check its backups
+            fs.copyFileSync(dbPath, path.join(backups, 'backup-9999-01-01T00-00-00-000Z-v1.9.6.db'));
+            expect(findGoodBackup(backups)).toBe(good);
+
+            restoreBackup(findGoodBackup(backups)!, dbPath);
+            expect(findDamage(dbPath)).toBeNull();
+            expect(openDb().prepare('SELECT COUNT(*) AS n FROM "Result"').get()).toEqual({ n: 309 });
+
+            fs.writeFileSync(good, 'not a database at all, really not'.repeat(200));
+            expect(findGoodBackup(backups)).toBeUndefined();
+        });
+    });
+
+    it('do not mistake an unexpected value for damage', () => {
+        const db = openDb();
+        db.exec('CREATE TABLE t (a INTEGER CHECK (a > 0)); PRAGMA ignore_check_constraints = ON; INSERT INTO t VALUES (-1)');
+        expect(JSON.stringify(openDb().prepare('PRAGMA quick_check').all())).toContain('CHECK constraint failed');
+        expect(findDamage(dbPath)).toBeNull();
     });
 });

@@ -36,6 +36,8 @@ export interface ScrapedReview {
     attachedPhotos?: number;
     /** Collected by an earlier run and kept because this run could not see it. */
     carriedOver?: boolean;
+    /** When a kept review was last read from Google. Text and owner reply are as of then. */
+    readAt?: string;
 }
 
 export type RatingDistribution = Record<1 | 2 | 3 | 4 | 5, number>;
@@ -339,14 +341,19 @@ function isTruncationOf(short?: string, full?: string): boolean {
 
 /**
  * Fresh reviews first, then every known review this run did not return.
- * `known` must already carry `publishedAt` so its relative date can be brought
- * up to date.
+ * `known` must already carry `publishedAt` and `responseAt` so the relative
+ * dates can be brought up to date.
  */
 export function carryForward(fresh: ScrapedReview[], known: ScrapedReview[], now = new Date()): ScrapedReview[] {
     const seen = new Set(fresh.flatMap(identityKeys));
     const kept = dedupeReviews(known)
         .filter(r => !identityKeys(r).some(k => seen.has(k)))
-        .map(r => ({ ...r, carriedOver: true, publishedDate: refreshRelativeDate(r, now) }));
+        .map(r => ({
+            ...r,
+            carriedOver: true,
+            publishedDate: refreshRelativeDate(r.publishedDate, r.editedAt || r.publishedAt, now),
+            responseDate: refreshRelativeDate(r.responseDate, r.responseAt, now),
+        }));
     return [...fresh, ...kept];
 }
 
@@ -374,9 +381,7 @@ export function toRelativeDate(date: Date, now: Date): string {
     return say(Math.max(1, Math.floor(elapsed / HOUR_MS)), 'hour');
 }
 
-function refreshRelativeDate(review: ScrapedReview, now: Date): string | undefined {
-    const shown = review.editedAt || review.publishedAt;
-    if (!shown) return review.publishedDate;
-    const prefix = /^edited/i.test(review.publishedDate || '') ? 'Edited ' : '';
-    return prefix + toRelativeDate(new Date(shown), now);
+function refreshRelativeDate(relative: string | undefined, date: string | undefined, now: Date): string | undefined {
+    if (!date) return relative;
+    return (/^edited/i.test(relative || '') ? 'Edited ' : '') + toRelativeDate(new Date(date), now);
 }

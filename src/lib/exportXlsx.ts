@@ -102,11 +102,12 @@ function addBusinessSheet(workbook: ExcelJS.Workbook, name: string, { market }: 
 }
 
 function addSummarySheet(workbook: ExcelJS.Workbook, report: ExportReport) {
-    const { keyword, scan, market, tracksBusiness, targetName, capturedAt } = report;
+    const { keyword, scan, market, tracksBusiness, targetName, matchNote, capturedAt } = report;
     const s = market.summary;
     const rows: Array<[label: string, value: Value, note?: string]> = [
         ['Keyword', keyword],
         ['Tracked business', tracksBusiness ? targetName : 'None'],
+        ...(matchNote ? [['Matched by', 'Name only', matchNote] as [string, Value, string]] : []),
         ['Captured at', capturedAt],
         ['Grid', gridDescription(scan)],
         ['Radius (km)', scan.radius],
@@ -233,6 +234,7 @@ export function buildAllScansWorkbook(scans: ScanOverview[]): ExcelJS.Workbook {
         { header: 'ATGR (whole grid)', width: 18, value: figure(s => round(s.atgr, 2)) },
         { header: 'Top 3 %', width: 10, value: figure(s => round(s.solv)) },
         { header: 'Visibility %', width: 12, value: figure(s => round(s.visibility)) },
+        { header: 'Warning', width: 60, value: r => r.report?.matchNote },
         { header: 'Businesses Sheet', width: 32, value: r => sheetNames[scans.indexOf(r)] ?? r.problem },
     ], scans);
     return workbook;

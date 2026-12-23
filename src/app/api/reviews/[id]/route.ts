@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { Prisma } from '@prisma/client';
 import { logger } from '@/lib/logger';
-import { analyzeStoredRun, cancelReviewJob, listReviewRuns, readReport, recoverInterruptedReviews, reviewExtras } from '@/lib/reviewJobs';
+import { analyzeStoredRun, cancelReviewJob, listReviewRuns, readReport, recoverInterruptedReviews, reviewExtras, runKey } from '@/lib/reviewJobs';
 
 // Reports of earlier runs are recomputed on demand and never change, while the page polls
 const runReports = new Map<string, string>();
@@ -27,10 +27,9 @@ export async function GET(
         const page = Math.max(1, parseInt(url.searchParams.get('page') || '1') || 1);
         const limit = Math.max(0, parseInt(url.searchParams.get('limit') || '0') || 0);
 
-        const legacyRunId = `${id}-legacy`;
         const stored = await listReviewRuns(id);
         const runs = stored.map((r, idx) => ({
-            runId: r.runId ?? legacyRunId,
+            runId: runKey(id, r.runId),
             runAt: (r.runAt ?? analysis.createdAt).toISOString(),
             reviewCount: r.reviewCount,
             label: `Run ${idx + 1}`,
@@ -46,7 +45,7 @@ export async function GET(
         let analysisData = analysis.analysisData;
         if (activeRun && activeIndex !== currentIndex) {
             const key = runs[activeIndex].runId;
-            analysisData = runReports.get(key) ?? JSON.stringify(await analyzeStoredRun(id, activeRun, analysis.createdAt, snapshots.find(s => s.runId === activeRun.runId)));
+            analysisData = runReports.get(key) ?? JSON.stringify(await analyzeStoredRun(id, activeRun, analysis.createdAt, snapshots.find(s => s.runId === key)));
             if (runReports.size >= MAX_CACHED_REPORTS) runReports.delete(runReports.keys().next().value!);
             runReports.set(key, analysisData);
         }
@@ -54,7 +53,7 @@ export async function GET(
         const rows: any[] = activeRun ? await prisma.$queryRaw(Prisma.sql`
             SELECT * FROM Review WHERE analysisId = ${id} AND runId IS ${activeRun.runId}
             ORDER BY rating ASC, rowid ASC${limit > 0 ? Prisma.sql` LIMIT ${limit} OFFSET ${(page - 1) * limit}` : Prisma.empty}`) : [];
-        const total = activeRun?.reviewCount ?? 0;
+        const total = activeRun?.rowCount ?? 0;
 
         // Convert SQLite booleans and BigInts for JSON serialization
         const reviews = rows.map((r: any) => ({
@@ -75,7 +74,8 @@ export async function GET(
             reviews,
             runs,
             activeRunId: runs[activeIndex]?.runId ?? null,
-            collectedReviews: total,
+            currentRunId: runs[currentIndex]?.runId ?? null,
+            collectedReviews: activeRun?.reviewCount ?? 0,
             collection: activeIndex === currentIndex ? collection : null,
             snapshots,
             pagination: limit > 0 ? {

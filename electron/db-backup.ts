@@ -1,14 +1,36 @@
 /** Backups of the user's database. No Electron imports, so it can be tested. */
 import fs from 'fs';
 import path from 'path';
-import type { SqliteConstructor } from './sqlite-types';
+import type { SqliteConstructor, SqliteDatabase } from './sqlite-types';
 
 const KEEP_BACKUPS = 5;
 const MIN_AGE_MS = 20 * 60 * 60 * 1000;
 
 /**
+ * What is wrong with a database file, or null when it is undamaged. The message
+ * is recognized by isDamagedDatabaseError.
+ */
+export function findDamage(file: string): string | null {
+  const DatabaseClass: SqliteConstructor = require('better-sqlite3');
+  let db: SqliteDatabase | undefined;
+  try {
+    db = new DatabaseClass(file, { fileMustExist: true });
+    const problems = (db.prepare('PRAGMA quick_check').all() as { quick_check: string }[])
+      .map((row) => row.quick_check)
+      // Unexpected values are no damage: the file can be read completely.
+      .filter((problem) => problem !== 'ok' && !/ value in |^CHECK constraint/.test(problem));
+    return problems.length ? `The database is malformed: ${problems[0]}` : null;
+  } catch (err: any) {
+    return err?.message || String(err);
+  } finally {
+    db?.close();
+  }
+}
+
+/**
  * Copy a database through SQLite's backup API. A plain file copy misses the
- * changes that are still in the -wal file next to it.
+ * changes that are still in the -wal file next to it. Throws when the copy is
+ * damaged, so that a damaged database never takes the place of a good backup.
  */
 export async function copyDatabase(source: string, target: string): Promise<void> {
   const DatabaseClass: SqliteConstructor = require('better-sqlite3');
@@ -19,6 +41,11 @@ export async function copyDatabase(source: string, target: string): Promise<void
     await db.backup(partial);
   } finally {
     db.close();
+  }
+  const damage = findDamage(partial);
+  if (damage) {
+    fs.rmSync(partial, { force: true });
+    throw new Error(damage);
   }
   fs.renameSync(partial, target);
 }
@@ -31,6 +58,11 @@ export function listBackups(backupDir: string): string[] {
     .sort()
     .reverse()
     .map((f) => path.join(backupDir, f));
+}
+
+/** The newest backup that can be read completely. Older versions also kept damaged ones. */
+export function findGoodBackup(backupDir: string): string | undefined {
+  return listBackups(backupDir).find((file) => findDamage(file) === null);
 }
 
 /**

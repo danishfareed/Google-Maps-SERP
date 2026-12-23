@@ -1,6 +1,6 @@
 /** What the XLSX and PDF exports have in common. */
 
-import { analyzeMarket, type Market, type MarketGridPoint, type MarketPoint } from './marketAnalysis';
+import { analyzeMarket, doubtfulMatchNote, type Market, type MarketGridPoint, type MarketPoint } from './marketAnalysis';
 
 export interface ExportScan {
     id?: string;
@@ -30,6 +30,8 @@ export interface ExportReport {
     /** Whether the scan looks for a business. Without one, "not found" means nothing. */
     tracksBusiness: boolean;
     targetName: string | null;
+    /** Whose ranks these are when that is in doubt, otherwise null. */
+    matchNote: string | null;
     /** When the last point of the run was captured. */
     capturedAt: Date | null;
 }
@@ -41,6 +43,7 @@ export function createReport(keyword: string, points: ExportPoint[], scan: Expor
         keyword, scan, points, market,
         tracksBusiness: Boolean(scan.businessName?.trim() || scan.placeId?.trim() || market.target),
         targetName: scan.businessName?.trim() || market.target?.name || null,
+        matchNote: doubtfulMatchNote(points, scan, 'point'),
         capturedAt: captures.length > 0 ? new Date(captures.reduce((a, b) => Math.max(a, b))) : null,
     };
 }

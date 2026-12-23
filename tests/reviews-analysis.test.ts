@@ -126,6 +126,14 @@ describe('analyzeRun', () => {
         expect(competitive.industryBenchmark.map(b => b.metric)).toEqual(['Average Rating', 'Net Promoter Score']);
     });
 
+    it("takes Google's figures even when more reviews are stored than Google still shows", () => {
+        const { overview, coverage } = analyzeReviews(many(60, i => review(i < 10 ? 1 : 5)), {
+            capturedAt: CAPTURED, totalReviews: 55, ratingDistribution: { 1: 5, 2: 0, 3: 0, 4: 0, 5: 50 },
+        });
+        expect(overview.averageRating).toBe(4.64);
+        expect(coverage).toMatchObject({ collected: 60, total: 55, percentage: 100, isPartial: false, ratingSource: 'google' });
+    });
+
     it.each([0, 1, 2])('has no NaN or infinite figures with %i reviews', count => {
         for (const make of [() => review(5), () => review(1, 'Bad'), () => review(3, '...', { publishedDate: undefined })]) {
             const analysis = analyzeReviews(many(count, make), { capturedAt: CAPTURED });

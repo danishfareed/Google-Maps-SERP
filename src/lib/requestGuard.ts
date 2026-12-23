@@ -17,6 +17,20 @@ export function isLoopbackHost(host: string | null): boolean {
     return ['localhost', '127.0.0.1', '::1'].includes(hostnameOf(host || ''));
 }
 
+/**
+ * False when a website may have pointed its own domain at this computer to read
+ * the app. That needs a domain name, so plain addresses and names of the local
+ * network are fine. Only the desktop app is always reached as 127.0.0.1.
+ */
+export function isKnownHost(host: string | null, { desktop, allowed = '' }: { desktop: boolean; allowed?: string }): boolean {
+    const name = hostnameOf(host || '');
+    if (isLoopbackHost(host)) return true;
+    if (desktop || !name) return false;
+    const isAddress = name.includes(':') || /^\d+\.\d+\.\d+\.\d+$/.test(name);
+    return isAddress || !name.includes('.') || /\.(local|localhost)$/.test(name)
+        || allowed.toLowerCase().split(',').some(entry => entry.trim() === name);
+}
+
 /** True when a proxy in front of the server says the visitor is on another computer. */
 export function isForwardedFromElsewhere(headers: Headers): boolean {
     const visitor = headers.get('x-forwarded-for')?.split(',')[0].trim();
@@ -35,13 +49,8 @@ function hostOfOrigin(origin: string): string | null {
  * Why an API request must be refused, or null when it is fine. Programs such as
  * curl send none of these headers and are allowed.
  */
-export function rejectionReason(headers: Headers, { desktop }: { desktop: boolean }): string | null {
+export function rejectionReason(headers: Headers): string | null {
     const host = headers.get('host');
-
-    // The desktop app is only reached under this name. Another one means that a
-    // website's domain was pointed at this computer.
-    if (desktop && !isLoopbackHost(host)) return 'Unknown host';
-
     const origin = headers.get('origin');
     if (origin !== null) {
         const allowed = [host, headers.get('x-forwarded-host')].filter(Boolean);

@@ -72,7 +72,7 @@ export function CityGridForm({ onPoints, generated }: CityGridFormProps) {
             onPoints(points, {
                 lat: data.cityMeta?.lat ?? average(p => p.lat),
                 lng: data.cityMeta?.lng ?? average(p => p.lng),
-            }, type === 'zip' ? 'ZIP' : 'SMART');
+            }, data.source === 'zip' ? 'ZIP' : 'SMART');
         } catch {
             setError('The city could not be loaded. Check your connection and try again.');
         } finally {

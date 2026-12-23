@@ -1,9 +1,12 @@
 import ExcelJS from 'exceljs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { buildReviewCsv, buildReviewJson, buildReviewWorkbook, csvCell, excelText, reportFileName } from '../src/lib/reviewExport';
-import { buildReviewReport, describeBasis, describeChange, reviewFlow, type ReviewAnalysisDetail } from '../src/lib/reviewReport';
+import { buildReviewReport, describeBasis, describeChange, describeReading, describeReplyBasis, reviewFlow, type ReviewAnalysisDetail } from '../src/lib/reviewReport';
 import { buildReviewReportHtml } from '../src/lib/reviewReportHtml';
 import { readProgressStream, type ProgressLine } from '../src/lib/reviewStream';
+
+// West of Greenwich the evening is already the next day in UTC
+vi.hoisted(() => { process.env.TZ = 'America/Chicago'; });
 
 const reviewRow = (id: number, rating: number, text?: string, extra = {}) => ({
     id: `r${id}`, reviewerName: `Reviewer ${id}`, reviewerUrl: `https://www.google.com/maps/contrib/${1000 + id}`, rating, text, publishedDate: '2 months ago', ...extra,
@@ -18,8 +21,8 @@ function detail(extra: Partial<ReviewAnalysisDetail> = {}): ReviewAnalysisDetail
             reviewRow(2, 1, '=HYPERLINK("http://example.com","click") <script>alert(1)</script>, "quoted"\nsecond line'),
             reviewRow(3, 5, 'x'.repeat(40_000), { publishedDate: 'a week ago', responseText: '+Thanks' }),
         ],
-        runs: [{ runId: 'run0', runAt: '2026-03-02T00:00:00.000Z', reviewCount: 3, label: 'Run 1' }],
-        activeRunId: 'run0', collection: null, ...extra,
+        runs: [{ runId: 'run0', runAt: '2026-03-02T12:00:00.000Z', reviewCount: 3, label: 'Run 1' }],
+        activeRunId: 'run0', currentRunId: 'run0', collection: null, ...extra,
     } as ReviewAnalysisDetail;
 }
 
@@ -96,6 +99,90 @@ describe('exports', () => {
     it('keeps letters of every script in file names', () => {
         expect(reportFileName(report, 'pdf')).toBe('Café_日本_b_reviews_2026-03-02.pdf');
     });
+
+    it('dates files by the day on this computer', () => {
+        expect(reportFileName({ ...report, capturedAt: '2026-12-23T02:58:00.000Z' }, 'csv')).toMatch(/_2026-12-22\.csv$/);
+    });
+
+    it('says when there is too little text for topics instead of leaving the section empty', () => {
+        const starsOnly = buildReviewReport(detail({ reviews: [reviewRow(1, 5), reviewRow(2, 4)] }));
+        expect(buildReviewReportHtml(starsOnly)).toContain('<h2>What customers talk about</h2><p>Not enough written reviews to find topics.</p>');
+        const written = buildReviewReport(detail({ reviews: [reviewRow(1, 5, 'The staff was friendly and helpful.')] }));
+        expect(buildReviewReportHtml(written)).not.toContain('Not enough written reviews');
+    });
+});
+
+describe('a report with reviews kept from earlier runs', () => {
+    const kept = (id: number, rating: number, extra = {}) => reviewRow(id, rating, `Kept text ${id}`, { carriedOver: true, readAt: '2026-02-16T18:00:00.000Z', publishedDate: '11 months ago', ...extra });
+    const fresh = (id: number, rating: number, extra = {}) => reviewRow(id, rating, `Fresh text ${id}`, { responseText: `Thank you ${id}`, responseDate: 'a month ago', ...extra });
+    const report = buildReviewReport(detail({
+        reviews: [...[1, 2, 3, 4, 5].map(n => fresh(n, 5)), ...Array.from({ length: 20 }, (_, i) => kept(10 + i, i < 8 ? 1 : 5))],
+        totalReviews: 30, averageRating: 4.6,
+        runs: [{ runId: 'run0', runAt: '2026-12-22T20:00:00.000Z', reviewCount: 25, label: 'Run 2' }],
+    }));
+    const reading = '5 read on December 22, 2026, 20 kept from earlier runs (last read February 16, 2026)';
+
+    it('says how many were read now and how many earlier', () => {
+        expect(describeBasis(report)).toBe('25 of 30 reviews (83.3%)');
+        expect(describeReading(report)).toBe(reading);
+        const mixed = buildReviewReport(detail({ reviews: [fresh(1, 5), kept(2, 5), kept(3, 5, { readAt: '2026-01-05T18:00:00.000Z' })] }));
+        expect(describeReading(mixed)).toContain('last read between January 5, 2026 and February 16, 2026');
+        expect(describeReading(buildReviewReport(detail()))).toBe('read on March 2, 2026');
+    });
+
+    it('bases statements about owner replies on the reviews read now', () => {
+        const { overview, responses, actions, competitive } = report.analysis;
+        expect(overview.responseRate).toBe(100);
+        expect(responses).toMatchObject({ basis: 5, totalResponses: 5, responseRate: 100, responseRateNegative: null, unrespondedNegatives: [], keptWithoutReply: 8 });
+        expect([...overview.weaknessesSummary, ...overview.riskAlerts].filter(s => /repl/i.test(s))).toEqual([]);
+        expect(actions.priorityIssues.map(i => i.issue)).not.toContain('Negative reviews without a reply');
+        expect(actions.suggestedResponses).toEqual([]);
+        expect(actions.quickWins).toContain('Check on Google whether the 8 older negative reviews that had no reply when they were last read are still unanswered');
+        expect(competitive.industryBenchmark.map(b => b.metric)).not.toContain('Response Rate');
+        expect(describeReplyBasis(report)).toBe('Based on the 5 reviews read on December 22, 2026. The other 20 were last read February 16, 2026, and the owner may have replied since. 8 negative reviews among them had no reply at that time.');
+        expect(describeReplyBasis(buildReviewReport(detail()))).toBeNull();
+    });
+
+    it('still reports unanswered reviews that were read now', () => {
+        const open = buildReviewReport(detail({ reviews: [...Array.from({ length: 10 }, (_, i) => reviewRow(i, 1, 'Bad')), kept(50, 1)] }));
+        expect(open.analysis.actions.priorityIssues.find(i => i.issue === 'Negative reviews without a reply')?.evidence).toBe('No owner reply to 10 of 10 negative reviews (1-2 stars)');
+        expect(open.analysis.overview.weaknessesSummary).toContain('Owner replies to only 0% of the reviews read in this run');
+    });
+
+    it('marks them in the PDF', () => {
+        const html = buildReviewReportHtml(report);
+        expect(html).toContain(`<p>25 of 30 reviews (83.3%): ${reading}</p>`);
+        expect(html).toContain('may have been edited, answered or removed since');
+        expect(html).toContain('of the 5 reviews read in this run');
+        expect(html).toContain('The other 20 were last read February 16, 2026');
+        expect(html).not.toContain('Negative reviews without a reply');
+        expect(html.match(/Kept from an earlier run, last read February 16, 2026\. No owner reply at that time\./g)).toHaveLength(20);
+        expect(buildReviewReportHtml(buildReviewReport(detail()))).not.toMatch(/earlier run/);
+    });
+
+    it('marks them in the workbook, the CSV and the JSON', async () => {
+        const workbook = await buildReviewWorkbook(report);
+        const summary = workbook.getWorksheet('Executive Summary')!;
+        expect(summary.getCell('A2').value).toContain(reading);
+        const cells: unknown[][] = [];
+        summary.eachRow(row => cells.push([1, 2, 3].map(n => row.getCell(n).value)));
+        expect(cells).toContainEqual(['Read in this run', 5, '']);
+        expect(cells.find(c => c[0] === 'Kept from earlier runs')?.[1]).toBe(20);
+        expect(cells.find(c => c[0] === 'Response rate')?.[2]).toBe(describeReplyBasis(report));
+
+        const [header, ...rows] = parseCsv(buildReviewCsv(report));
+        const column = (name: string, row: string[]) => row[header.indexOf(name)];
+        const lines = rows.map(r => [column('Read in This Run', r), column('Last Read', r), column('Shown on Google', r)]);
+        expect(lines.filter(l => l[0] === 'Yes')).toEqual(Array(5).fill(['Yes', '2026-12-22', '2 months ago']));
+        expect(lines.filter(l => l[0] === 'No')).toEqual(Array(20).fill(['No', '2026-02-16', '']));
+        const sheet = workbook.getWorksheet('All Reviews')!;
+        expect(sheet.getColumn('readNow').values.filter(v => v === 'No')).toHaveLength(20);
+        expect(sheet.getColumn('lastRead').values.filter(v => v === '2026-02-16')).toHaveLength(20);
+
+        const json = buildReviewJson(report);
+        expect(json.metadata).toMatchObject({ reviewsReadInThisRun: 5, reviewsKeptFromEarlierRuns: 20, replyBasis: describeReplyBasis(report) });
+        expect(json.reviews.filter(r => !r.readInThisRun).map(r => r.lastReadAt)).toEqual(Array(20).fill('2026-02-16T18:00:00.000Z'));
+    });
 });
 
 describe('buildReviewReport', () => {
@@ -106,7 +193,7 @@ describe('buildReviewReport', () => {
     const runs = snapshots.map((s, i) => ({ runId: s.runId, runAt: s.capturedAt, reviewCount: 3, label: `Run ${i + 1}` }));
 
     it('compares the profile with the previous run', () => {
-        const report = buildReviewReport(detail({ runs, snapshots, activeRunId: 'run1', totalReviews: 112 }));
+        const report = buildReviewReport(detail({ runs, snapshots, activeRunId: 'run1', currentRunId: 'run1', totalReviews: 112 }));
         expect(describeChange(report.change!)).toBe('+12 reviews (5★ +11, 1★ +1), average 4.00 to 4.07');
         expect(describeBasis(report)).toBe('3 of 112 reviews (2.7%)');
         expect(report.analysis.overview.averageRating).toBeCloseTo(4.07, 2);
@@ -114,7 +201,7 @@ describe('buildReviewReport', () => {
     });
 
     it('describes an earlier run with the figures of that time', () => {
-        const report = buildReviewReport(detail({ runs, snapshots, activeRunId: 'run0', totalReviews: 112, averageRating: 4.1 }));
+        const report = buildReviewReport(detail({ runs, snapshots, activeRunId: 'run0', currentRunId: 'run1', totalReviews: 112, averageRating: 4.1 }));
         expect(report).toMatchObject({ googleRating: 4, googleTotal: 100, change: null, capturedAt: '2026-01-10T00:00:00.000Z' });
     });
 

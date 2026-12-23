@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { Browser } from 'playwright-core';
-import { launchChromium, getElectronLaunchDefaults, desktopUserAgent } from '@/lib/browser';
+import { BrowserMissingError, launchChromium, getElectronLaunchDefaults, desktopUserAgent } from '@/lib/browser';
 import { classifyLookup, lookupBusiness, searchBusinesses, LookupInputError } from '@/lib/mapsLookup';
 import { logger } from '@/lib/logger';
 
@@ -64,9 +64,12 @@ export async function POST(request: Request) {
         if (error instanceof LookupInputError) {
             return NextResponse.json({ error: error.message }, { status: 400 });
         }
+        if (error instanceof BrowserMissingError) {
+            return NextResponse.json({ error: error.message, code: 'BROWSER_MISSING' }, { status: 503 });
+        }
         if (request.signal.aborted) return new NextResponse(null, { status: 499 });
         await logger.error(`Business lookup failed: ${error.message}`, 'API');
-        return NextResponse.json({ error: 'Lookup failed', details: error.message }, { status: 500 });
+        return NextResponse.json({ error: 'Google Maps could not be searched right now. Please try again.', details: error.message }, { status: 500 });
     } finally {
         request.signal.removeEventListener('abort', abandon);
         if (browser) await browser.close().catch(() => { });

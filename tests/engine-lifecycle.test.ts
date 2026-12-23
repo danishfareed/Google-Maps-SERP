@@ -8,6 +8,7 @@ vi.mock('@/lib/browser', async () => (await import('./fixtures/engine/fakes')).b
 import { prisma } from '@/lib/prisma';
 import { createTables } from './fixtures/engine/db';
 import { cancelScan, enqueueScan, getQueueStatus, isScanActive, recoverQueue } from '@/lib/scanQueue';
+import { listRuns } from '@/lib/runHistory';
 import { scanTiming } from '@/lib/scanner';
 import { POST as createScan } from '@/app/api/scans/route';
 import { POST as stopScan } from '@/app/api/scans/[id]/stop/route';
@@ -98,6 +99,8 @@ describe('a scan', () => {
         const { id } = await create();
         expect((await settled(id)).status).toBe('COMPLETED');
         expect((await pointsOf(id)).every(p => p.rank === null && p.error === null)).toBe(true);
+        expect((await listRuns(id))[0].summary).toMatchObject({ capturedPoints: 4, notFoundPoints: 4, failedPoints: 0 });
+        expect((await rerun(id, { resume: true })).status).toBe(409);
     });
 
     it('starts a new browser when Chromium crashes', async () => {
@@ -350,6 +353,16 @@ describe('alerts', () => {
         await rerun(id);
         await settled(id);
         expect((await alertsOf(id)).at(-1)!.message).toMatch(/no longer appears/);
+    });
+
+    it('compares with a run in which Google had no results', async () => {
+        google.search = async () => [];
+        const { id } = await create();
+        await settled(id);
+        ranks(2, 2, 2, 2);
+        await rerun(id);
+        await settled(id);
+        expect((await alertsOf(id)).map(a => a.type)).toEqual(['RANK_UP']);
     });
 
     it('keeps one error alert for a scan that fails every time', async () => {

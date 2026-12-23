@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { ChevronDown, ChevronUp, Eye } from 'lucide-react';
-import { countReviews, stars, type ReportReview } from '@/lib/reviewReport';
+import { countReviews, longDate, stars, type ReportReview } from '@/lib/reviewReport';
 
 export function Section({ id, title, icon, note, children }: { id: string; title: string; icon: React.ReactNode; note?: string; children: React.ReactNode }) {
     return (
@@ -81,6 +81,7 @@ export function SourceReviews({ reviews, total = reviews.length }: { reviews: Re
                                 <ReviewerName review={r} />
                                 <Stars rating={r.rating} className="text-[10px]" />
                                 {r.publishedDate && <span className="text-[10px] text-gray-500">{r.publishedDate}</span>}
+                                {r.carriedOver && <span className="text-[10px] text-amber-800">{r.readAt ? `last read ${longDate(r.readAt)}` : 'kept from an earlier run'}</span>}
                             </div>
                             <p dir="auto" className="text-xs text-gray-600 break-words">{r.text || 'Stars only, no text'}</p>
                         </div>

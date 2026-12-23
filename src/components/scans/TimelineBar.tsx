@@ -7,13 +7,15 @@ import type { ReportRun } from './reportData';
 interface TimelineBarProps {
     runs: ReportRun[];
     activeRunId: string | null;
+    /** The newest run, which has no entry here when it ended before its first pin. */
+    currentRunId?: string | null;
     onSelectRun: (runId: string) => void;
 }
 
 const day = (date: Date) => date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 const time = (date: Date) => date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
 
-export function TimelineBar({ runs, activeRunId, onSelectRun }: TimelineBarProps) {
+export function TimelineBar({ runs, activeRunId, currentRunId, onSelectRun }: TimelineBarProps) {
     const scrollRef = useRef<HTMLDivElement>(null);
     const activeRef = useRef<HTMLButtonElement>(null);
 
@@ -42,7 +44,7 @@ export function TimelineBar({ runs, activeRunId, onSelectRun }: TimelineBarProps
                     </button>
                 )}
                 <div ref={scrollRef} className="relative flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar px-1 py-1">
-                    {runs.map((run, idx) => {
+                    {runs.map((run) => {
                         const selected = run.runId === activeRunId;
                         const date = new Date(run.runAt);
                         return (
@@ -56,7 +58,7 @@ export function TimelineBar({ runs, activeRunId, onSelectRun }: TimelineBarProps
                                     ? 'bg-blue-600 border-blue-600 text-white'
                                     : 'bg-gray-50 border-gray-200 text-gray-700 hover:bg-gray-100'}`}
                             >
-                                <span className="text-xs font-bold">{day(date)}{idx === runs.length - 1 && ' (latest)'}</span>
+                                <span className="text-xs font-bold">{day(date)}{run.runId === currentRunId && ' (latest)'}</span>
                                 <span className={`text-[11px] ${selected ? 'text-blue-100' : 'text-gray-500'}`}>
                                     {time(date)}, {run.resultCount} pins
                                 </span>

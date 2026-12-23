@@ -26,6 +26,8 @@ const table = (sheet: ExcelJS.Worksheet) => {
     return rows.map(row => Object.fromEntries(header.map((name, i) => [name, row[i]])));
 };
 
+const WARNING = 'This scan tracks "Acme" by name only. The ranks belong to "Acme Plumbing" (1 point).';
+
 describe('Excel export', () => {
     it('holds the figures of the run, without the failed point', async () => {
         const workbook = await reopen(buildScanWorkbook(createReport('plumber', points, scan)));
@@ -43,6 +45,19 @@ describe('Excel export', () => {
         expect(results).toHaveLength(5);
         // A review count of 0 beside a rating was never captured
         expect(results.find(r => r['Business Name'] === ARABIC.name)).toMatchObject({ Rating: 4.5, Reviews: undefined });
+    });
+
+    it('warns when the ranks may belong to another business', async () => {
+        const byName = { ...scan, businessName: 'Acme', placeId: null };
+        const [summary] = (await reopen(buildScanWorkbook(createReport('plumber', points, byName)))).worksheets.map(table);
+        expect(Object.values(summary.find(r => r.Figure === 'Matched by')!)).toEqual(['Matched by', 'Name only', WARNING]);
+        expect(table((await reopen(buildAllScansWorkbook([{ scan: byName, report: createReport('plumber', points, byName) }]))).worksheets[0]))
+            .toMatchObject([{ Warning: WARNING }]);
+
+        for (const sure of [scan, { ...scan, placeId: null }]) {
+            const [figures] = (await reopen(buildScanWorkbook(createReport('plumber', points, sure)))).worksheets.map(table);
+            expect(figures.map(r => r.Figure)).not.toContain('Matched by');
+        }
     });
 
     it('stores text that looks like a formula as text', async () => {
@@ -87,6 +102,23 @@ describe('Excel export', () => {
 });
 
 describe('PDF export', () => {
+    // The text as it stands in the file, whatever lines it was broken into
+    const textOf = (data: typeof points, details: object) => [...buildScanPdf(createReport('plumber', data, details)).output().matchAll(/\((.*)\) Tj/g)]
+        .map(match => match[1].replace(/\\(.)/g, '$1')).join(' ');
+
+    it('warns when the ranks may belong to another business', () => {
+        expect(textOf(points, { ...scan, businessName: 'Acme', placeId: null })).toContain(WARNING);
+        for (const sure of [scan, { ...scan, placeId: null }]) expect(textOf(points, sure)).not.toContain('by name only');
+    });
+
+    it('says when Google has no results at all', () => {
+        const nothing = Array.from({ length: 9 }, (_, i) => ({ ...points[0], ...point(i, '[]', ACME.cid) }));
+        const text = textOf(nothing, scan);
+        expect(text).toContain('Google has no results for this keyword at any captured point.');
+        expect(text).not.toMatch(/NaN|undefined|Infinity/);
+        expect(buildScanPdf(createReport('plumber', nothing, scan)).getNumberOfPages()).toBe(2);
+    });
+
     it('is written for full, failed, empty and very large scans', () => {
         const pagesOf = (data: typeof points, details = {}) => buildScanPdf(createReport('plumber', data, details)).getNumberOfPages();
         expect(pagesOf(points, scan)).toBe(3);

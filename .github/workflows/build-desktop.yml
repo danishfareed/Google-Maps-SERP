@@ -40,6 +40,8 @@ jobs:
 
       - run: npm ci
       - run: npm run typecheck
+      # Tests that need a browser are skipped without one
+      - run: npx playwright install --with-deps chromium-headless-shell
       - run: npm test
 
       # GeoNames updates daily; once a month is recent enough.

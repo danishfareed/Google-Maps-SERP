@@ -27,7 +27,7 @@ export interface AnalyzeOptions {
     businessName?: string | null;
     /** Review count shown on the Google profile. */
     totalReviews?: number | null;
-    /** Star counts Google publishes for all reviews; used when only part of them was collected. */
+    /** Star counts Google publishes for all reviews; they win over counting the collected ones. */
     ratingDistribution?: RatingDistribution | null;
     /** Google showed only a selection of the reviews, so the newest ones may be missing. */
     limited?: boolean | null;
@@ -58,7 +58,7 @@ export function analyzeRun<T extends ScrapedReview>(rows: T[], options: AnalyzeO
 
     const collectedStars = summarizeStars(countStars(enriched), false);
     const googleStars = options.ratingDistribution ? summarizeStars(options.ratingDistribution, true) : null;
-    const stars = googleStars && googleStars.total > collectedStars.total ? googleStars : collectedStars;
+    const stars = googleStars?.total ? googleStars : collectedStars;
 
     const coverage = describeCoverage(enriched, {
         capturedAt,
@@ -118,6 +118,9 @@ function toDate(value?: Date | string | null): Date {
 // CLEANING
 // ============================================================
 
+/** The reviews a report on these rows is based on. */
+export const uniqueReviews = <T extends ScrapedReview>(rows: T[]): T[] => deduplicateReviews(rows.filter(isReview));
+
 /**
  * Older scrapes stored fragments of Google's response as reviews: rows without a profile
  * or a date whose "text" repeats an internal id. They must not count.
@@ -156,9 +159,11 @@ function describeCoverage(reviews: EnrichedReview[], input: {
     capturedAt: Date; total?: number | null; unreadableRemoved: number; duplicatesRemoved: number; ratingSource: 'google' | 'collected'; limited?: boolean | null;
 }): ReviewCoverage {
     const collected = reviews.length;
-    const total = input.total && input.total > 0 ? Math.max(input.total, collected) : null;
+    const total = input.total && input.total > 0 ? input.total : null;
     const percentage = total ? Math.min(100, Math.round((collected / total) * 1000) / 10) : null;
     const isPartial = percentage !== null && percentage < 95;
+    const kept = reviews.filter(r => r.carriedOver);
+    const readings = kept.flatMap(r => r.readAt ?? []).sort();
     return {
         collected, total, percentage, isPartial,
         isSelection: isPartial && Boolean(input.limited),
@@ -166,6 +171,8 @@ function describeCoverage(reviews: EnrichedReview[], input: {
         unreadableRemoved: input.unreadableRemoved,
         undated: reviews.filter(r => !r.age).length,
         withText: reviews.filter(r => r.text?.trim()).length,
+        kept: kept.length,
+        keptReadAt: readings.length ? { oldest: readings[0], newest: readings[readings.length - 1] } : null,
         confidence: collected === 0 ? 'NONE' : collected < 10 ? 'LOW' : collected < 50 ? 'MEDIUM' : 'HIGH',
         ratingSource: input.ratingSource,
         capturedAt: input.capturedAt.toISOString(),

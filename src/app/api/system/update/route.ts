@@ -34,7 +34,7 @@ export async function POST(req: Request) {
     if (!isLoopbackHost(req.headers.get('host')) || isForwardedFromElsewhere(req.headers)) {
         return NextResponse.json({ error: 'Updates can only be started on the computer that runs the app (http://localhost)' }, { status: 403 });
     }
-    const refused = rejectionReason(req.headers, { desktop: false });
+    const refused = rejectionReason(req.headers);
     if (refused) return NextResponse.json({ error: refused }, { status: 403 });
 
     if (!canSelfUpdate(PROJECT_ROOT)) {

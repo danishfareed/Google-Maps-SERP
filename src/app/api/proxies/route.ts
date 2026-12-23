@@ -79,6 +79,12 @@ export async function PUT(req: Request) {
             password: body.password === undefined || body.password === PASSWORD_MASK ? current.password : body.password,
         });
         if (changesAddress && 'error' in address) return badRequest(address.error);
+        // Otherwise anyone who can reach this route could have the stored password sent to a server of their own
+        const movesTo = 'error' in address ? null : address;
+        if (movesTo && current.password && (movesTo.host !== current.host || movesTo.port !== current.port)
+            && (body.password === undefined || body.password === PASSWORD_MASK)) {
+            return badRequest('Enter the password again to use it with another host or port');
+        }
         if (body.type !== undefined && !PROXY_TYPES.includes(body.type)) return badRequest(`type must be one of ${PROXY_TYPES.join(', ')}`);
         if (body.enabled !== undefined && typeof body.enabled !== 'boolean') return badRequest('enabled must be true or false');
 

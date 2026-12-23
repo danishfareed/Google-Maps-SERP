@@ -207,6 +207,35 @@ describe('older databases', () => {
     });
 });
 
+describe('points where Google has no results', () => {
+    it('count as captured and not found in every report', async () => {
+        await addScan('s', { currentRunId: 'r' });
+        await addRun('s', 'r', START, [FIRST, THIRD, '[]', '[]']);
+
+        const { body } = await call(getScan, 's');
+        expect(body.runs).toMatchObject([{ resultCount: 4, capturedPoints: 4, failedPoints: 0 }]);
+        expect(body.metrics).toMatchObject({ avgRank: 2, atgr: 11.5, coverage: 50 });
+
+        const { body: summary } = await call(getSummary, 's');
+        expect(summary.metrics).toMatchObject({ atgr: 11.5, capturedPoints: 4, failedPoints: 0 });
+        expect(summary.summary).toContain('2 of 4 grid points');
+        expect((await call(getShare, 's')).body.distribution).toMatchObject({ top3: 2, notFound: 2, notCaptured: 0 });
+        expect((await call(getHeatmap, 's')).body.points.map((p: { rank: number | null }) => p.rank)).toEqual([1, 3, 21, 21]);
+        expect((await call(getCompetitors, 's')).body).toMatchObject({ totalGridPoints: 4, failedGridPoints: 0 });
+    });
+
+    it('may be all there is', async () => {
+        await addScan('s', { currentRunId: 'r' });
+        await addRun('s', 'r', START, Array(9).fill('[]'));
+        const { body } = await call(getSummary, 's');
+        expect(body.metrics).toMatchObject({ avgRank: null, atgr: 21, capturedPoints: 9, failedPoints: 0 });
+        expect((await call(getCompetitors, 's')).body).toMatchObject({ competitors: [], marketConcentrationLabel: 'No Data' });
+        for (const report of [getScan, getAudit, getShare, getHeatmap]) {
+            expect((await call(report, 's')).status).toBe(200);
+        }
+    });
+});
+
 describe('scans without usable data', () => {
     it('reports a run whose points all failed without inventing ranks', async () => {
         await addScan('s', { currentRunId: 'r' });

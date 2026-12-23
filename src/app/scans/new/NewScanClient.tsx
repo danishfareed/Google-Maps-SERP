@@ -66,10 +66,15 @@ interface BusinessMatch {
     lng?: number | null;
 }
 
+/** A failed lookup that the API explains to the user: the browser is missing, or the link is wrong. */
+class LookupRefused extends Error { }
+
 /** The id to track a business by: a place id when there is one, otherwise its CID. */
 function trackingId(biz: BusinessMatch): string | undefined {
     return cleanPlaceId(biz.placeId) ?? resolveCid(biz) ?? undefined;
 }
+
+const STEP_HEADING = 'text-xl font-bold text-gray-900 mb-1 scroll-mt-20 focus:outline-none';
 
 function segmentClass(active: boolean) {
     return `flex-1 whitespace-nowrap px-3 py-1.5 text-xs font-bold rounded-md transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${active ? 'bg-white text-blue-600 shadow-sm' : 'text-gray-600 hover:text-gray-900'}`;
@@ -192,6 +197,7 @@ export default function NewScanClient({ copyFromScanId }: { copyFromScanId?: str
                 signal: controller.signal,
             });
             const data = await res.json();
+            if (res.status === 400 || data.code === 'BROWSER_MISSING') throw new LookupRefused(data.error);
             if (!res.ok) throw new Error(data.details || data.error || `HTTP ${res.status}`);
             return data;
         } finally {
@@ -212,7 +218,9 @@ export default function NewScanClient({ copyFromScanId }: { copyFromScanId?: str
             if (results.length === 0) setLookupMessage('No business found on Google Maps with this name. Add the city, or import it by link.');
         } catch (err) {
             if ((err as Error).name === 'AbortError') return;
-            setLookupMessage('Google Maps could not be searched right now. Try again, or import the business by link.');
+            setLookupMessage(err instanceof LookupRefused
+                ? err.message
+                : 'Google Maps could not be searched right now. Try again, or import the business by link.');
         }
     };
 
@@ -280,7 +288,9 @@ export default function NewScanClient({ copyFromScanId }: { copyFromScanId?: str
             if ((err as Error).name === 'AbortError') return;
             setLookupMessage(known
                 ? 'Business selected, but its map position could not be read. Enter the location to scan around.'
-                : 'This link could not be imported. Use the link of a single business from Google Maps.');
+                : err instanceof LookupRefused
+                    ? err.message
+                    : 'This link could not be imported. Use the link of a single business from Google Maps.');
         }
     };
 
@@ -354,6 +364,28 @@ export default function NewScanClient({ copyFromScanId }: { copyFromScanId?: str
 
     // ── Steps ──
 
+    const stepHeading = useRef<HTMLHeadingElement>(null);
+    const shownStep = useRef(currentStep);
+    // On a phone, the button that ends a step is far below the start of the next one.
+    useEffect(() => {
+        if (shownStep.current === currentStep) return;
+        shownStep.current = currentStep;
+        stepHeading.current?.focus({ preventScroll: true });
+        stepHeading.current?.scrollIntoView({ block: 'nearest' });
+    }, [currentStep]);
+
+    const noticeRef = useRef<HTMLDivElement>(null);
+    useEffect(() => { noticeRef.current?.scrollIntoView({ block: 'nearest' }); }, [notice]);
+
+    // Go to the first field that needs attention; on a phone it is out of view
+    const [refusals, setRefusals] = useState(0);
+    useEffect(() => {
+        if (refusals === 0) return;
+        const field = document.querySelector<HTMLElement>('[aria-invalid="true"]');
+        field?.focus({ preventScroll: true });
+        field?.scrollIntoView({ block: 'center' });
+    }, [refusals]);
+
     const goToStep = (step: number) => {
         setNotice(null);
         setCurrentStep(step);
@@ -370,7 +402,10 @@ export default function NewScanClient({ copyFromScanId }: { copyFromScanId?: str
             // An address that was typed but never looked up would scan the previous location.
             const located = location !== null && address === (resolvedAddress ?? address);
             const ready = (located && (resolvedAddress !== null || !address.trim())) || await geocode();
-            if (errors.keyword || errors.business || !ready) return;
+            if (errors.keyword || errors.business || !ready) {
+                setRefusals(n => n + 1);
+                return;
+            }
         }
         setCurrentStep(s => Math.min(s + 1, 3));
     };
@@ -456,7 +491,7 @@ export default function NewScanClient({ copyFromScanId }: { copyFromScanId?: str
             </nav>
 
             {notice && (
-                <div className="mb-6">
+                <div ref={noticeRef} className="mb-6 scroll-mt-20">
                     <Notice tone={notice.tone} onDismiss={() => setNotice(null)}>{notice.text}</Notice>
                 </div>
             )}
@@ -469,7 +504,7 @@ export default function NewScanClient({ copyFromScanId }: { copyFromScanId?: str
                             <div className="space-y-6">
                                 <div className="flex flex-wrap justify-between items-start gap-3">
                                     <div>
-                                        <h2 className="text-xl font-bold text-gray-900 mb-1">Search Parameters</h2>
+                                        <h2 ref={stepHeading} tabIndex={-1} className={STEP_HEADING}>Search Parameters</h2>
                                         <p className="text-gray-500 text-sm">Enter the search term and the location to scan around.</p>
                                     </div>
                                     <div role="group" aria-label="Scan mode" className="flex bg-gray-100 p-1 rounded-lg">
@@ -659,7 +694,7 @@ export default function NewScanClient({ copyFromScanId }: { copyFromScanId?: str
                             <div className="space-y-6">
                                 <div className="flex flex-wrap justify-between items-center gap-3">
                                     <div>
-                                        <h2 className="text-xl font-bold text-gray-900 mb-1">Grid Configuration</h2>
+                                        <h2 ref={stepHeading} tabIndex={-1} className={STEP_HEADING}>Grid Configuration</h2>
                                         <p className="text-gray-500 text-sm">Define the area and the pins to search from.</p>
                                     </div>
                                     <div role="group" aria-label="Grid type" className="flex bg-gray-100 p-1 rounded-lg">
@@ -763,7 +798,7 @@ export default function NewScanClient({ copyFromScanId }: { copyFromScanId?: str
                         {currentStep === 3 && (
                             <div className="space-y-6">
                                 <div>
-                                    <h2 className="text-xl font-bold text-gray-900 mb-1">Schedule Settings</h2>
+                                    <h2 ref={stepHeading} tabIndex={-1} className={STEP_HEADING}>Schedule Settings</h2>
                                     <p className="text-gray-500 text-sm">How often should this report run?</p>
                                 </div>
                                 <fieldset className="space-y-3 max-w-md mx-auto">
