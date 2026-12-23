@@ -1,84 +1,66 @@
-import { prisma } from '@/lib/prisma';
 import { NextResponse } from 'next/server';
-import { logger } from '@/lib/logger';
+import { normalizeName } from '@/lib/businessIdentity';
+import { round } from '@/lib/rankMetrics';
+import { comparableRuns, listRunsByScan, loadRankHistory, type ScanRun } from '@/lib/runHistory';
+import { findScansOf, reportErrorResponse } from '@/lib/scanReport';
 
-// Detects keyword cannibalization: multiple scans for same business
-// competing for overlapping geographic areas
+const MIN_OVERLAP = 0.3;
+const MIN_SIMILARITY = 0.3;
+const SAME_AREA_KM = 0.5;
+
+type TrackedScan = Awaited<ReturnType<typeof findScansOf>>[number] & { run: ScanRun };
+
+/**
+ * Finds scans of one business that compete with each other: similar keywords on overlapping areas.
+ * Different keywords on the same area, or one keyword in two cities, are normal tracking.
+ */
 export async function GET(request: Request) {
-    const { searchParams } = new URL(request.url);
-    const businessName = searchParams.get('businessName');
-
+    const businessName = new URL(request.url).searchParams.get('businessName');
     if (!businessName) {
         return NextResponse.json({ error: 'businessName is required' }, { status: 400 });
     }
 
     try {
-        const scans = await prisma.scan.findMany({
-            where: { businessName, status: 'COMPLETED' },
-            orderBy: { createdAt: 'desc' },
-            include: { results: true },
+        const found = await findScansOf(businessName);
+        const runs = await listRunsByScan(found.map(scan => scan.id));
+        const scans: TrackedScan[] = found.flatMap(scan => {
+            const run = comparableRuns(scan, runs.get(scan.id)!).pop();
+            return run ? [{ ...scan, run }] : [];
         });
 
         if (scans.length < 2) {
             return NextResponse.json({
                 businessName,
+                totalScans: scans.length,
                 cannibalization: [],
                 message: 'Need at least 2 completed scans to detect cannibalization',
             });
         }
 
-        const conflicts: any[] = [];
+        const pairs: Array<{ a: TrackedScan; b: TrackedScan; overlap: number; similarity: number }> = [];
+        scans.forEach((a, i) => scans.slice(i + 1).forEach(b => {
+            const overlap = areaOverlap(a, b);
+            const similarity = jaccardSimilarity(words(a.keyword), words(b.keyword));
+            if (overlap >= MIN_OVERLAP && similarity >= MIN_SIMILARITY) pairs.push({ a, b, overlap, similarity });
+        }));
 
-        // Compare each pair of scans
-        for (let i = 0; i < scans.length; i++) {
-            for (let j = i + 1; j < scans.length; j++) {
-                const scanA = scans[i];
-                const scanB = scans[j];
-
-                // Calculate geographic overlap using Haversine distance between centers
-                const distKm = haversine(scanA.centerLat, scanA.centerLng, scanB.centerLat, scanB.centerLng);
-                const combinedRadius = scanA.radius + scanB.radius;
-
-                if (distKm >= combinedRadius) continue; // No overlap
-
-                const overlapRatio = Math.max(0, 1 - (distKm / combinedRadius));
-
-                // Check keyword similarity
-                const keywordSimilarity = jaccardSimilarity(
-                    scanA.keyword.toLowerCase().split(/\s+/),
-                    scanB.keyword.toLowerCase().split(/\s+/)
-                );
-
-                // Only flag if keywords are similar AND areas overlap
-                if (keywordSimilarity < 0.3 && overlapRatio < 0.3) continue;
-
-                // Get latest run results for each
-                const resultsA = getLatestRunResults(scanA.results);
-                const resultsB = getLatestRunResults(scanB.results);
-
-                const avgRankA = calcAvgRank(resultsA);
-                const avgRankB = calcAvgRank(resultsB);
-
-                // Find overlapping grid points
-                const overlappingPoints = countOverlappingPoints(resultsA, resultsB);
-
-                conflicts.push({
-                    scanA: { id: scanA.id, keyword: scanA.keyword, avgRank: avgRankA, gridSize: scanA.gridSize },
-                    scanB: { id: scanB.id, keyword: scanB.keyword, avgRank: avgRankB, gridSize: scanB.gridSize },
-                    overlapRatio: Math.round(overlapRatio * 100),
-                    keywordSimilarity: Math.round(keywordSimilarity * 100),
-                    overlappingPoints,
-                    severity: overlapRatio > 0.7 && keywordSimilarity > 0.5 ? 'high'
-                        : overlapRatio > 0.4 || keywordSimilarity > 0.3 ? 'medium' : 'low',
-                    recommendation: generateRecommendation(scanA, scanB, overlapRatio, keywordSimilarity),
-                });
-            }
+        const points = new Map<string, Array<{ lat: number; lng: number }>>();
+        for (const scan of new Set(pairs.flatMap(p => [p.a, p.b]))) {
+            points.set(scan.id, (await loadRankHistory(scan.id, [scan.run]))[0].points);
         }
 
-        conflicts.sort((a, b) => {
-            const sev = { high: 3, medium: 2, low: 1 };
-            return (sev[b.severity as keyof typeof sev] || 0) - (sev[a.severity as keyof typeof sev] || 0);
-        });
+        const severityOrder = { high: 0, medium: 1, low: 2 };
+        const conflicts = pairs.map(({ a, b, overlap, similarity }) => ({
+            scanA: describeScan(a),
+            scanB: describeScan(b),
+            overlapRatio: Math.round(overlap * 100),
+            keywordSimilarity: Math.round(similarity * 100),
+            overlappingPoints: countOverlappingPoints(points.get(a.id)!, points.get(b.id)!),
+            severity: overlap > 0.7 && similarity > 0.7 ? 'high' as const
+                : overlap > 0.5 || similarity > 0.5 ? 'medium' as const : 'low' as const,
+            recommendation: recommend(a, b, similarity),
+        })).sort((x, y) => severityOrder[x.severity] - severityOrder[y.severity]
+            || y.keywordSimilarity + y.overlapRatio - x.keywordSimilarity - x.overlapRatio);
 
         return NextResponse.json({
             businessName,
@@ -86,9 +68,21 @@ export async function GET(request: Request) {
             cannibalization: conflicts,
         });
     } catch (error) {
-        logger.error('Cannibalization detection error', 'API', { error: String(error) });
-        return NextResponse.json({ error: 'Failed to detect cannibalization' }, { status: 500 });
+        return reportErrorResponse(error, 'Failed to detect cannibalization', 'API');
     }
+}
+
+function describeScan({ id, keyword, gridSize, run: { summary } }: TrackedScan) {
+    return {
+        id, keyword, gridSize,
+        avgRank: round(summary.avgRank),
+        atgr: round(summary.atgr),
+        coverage: round(summary.coverage),
+    };
+}
+
+function words(keyword: string): string[] {
+    return normalizeName(keyword).split(' ').filter(Boolean);
 }
 
 function haversine(lat1: number, lng1: number, lat2: number, lng2: number): number {
@@ -100,6 +94,20 @@ function haversine(lat1: number, lng1: number, lat2: number, lng2: number): numb
     return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+/** Share of the smaller scan circle that lies inside the other one, 0-1. */
+function areaOverlap(a: TrackedScan, b: TrackedScan): number {
+    const d = haversine(a.centerLat, a.centerLng, b.centerLat, b.centerLng);
+    const [r, R] = a.radius < b.radius ? [a.radius, b.radius] : [b.radius, a.radius];
+    if (r <= 0 || d >= r + R) return 0;
+    if (d <= R - r) return 1;
+
+    const cos = (x: number) => Math.acos(Math.min(1, Math.max(-1, x)));
+    const lens = r * r * cos((d * d + r * r - R * R) / (2 * d * r))
+        + R * R * cos((d * d + R * R - r * r) / (2 * d * R))
+        - 0.5 * Math.sqrt(Math.max(0, (-d + r + R) * (d + r - R) * (d - r + R) * (d + r + R)));
+    return lens / (Math.PI * r * r);
+}
+
 function jaccardSimilarity(a: string[], b: string[]): number {
     const setA = new Set(a);
     const setB = new Set(b);
@@ -108,56 +116,17 @@ function jaccardSimilarity(a: string[], b: string[]): number {
     return union === 0 ? 0 : intersection / union;
 }
 
-function getLatestRunResults(results: any[]): any[] {
-    if (results.length === 0) return [];
-    const byRunId = new Map<string | null, any[]>();
-    for (const r of results) {
-        const key = r.runId ?? '__legacy__';
-        if (!byRunId.has(key)) byRunId.set(key, []);
-        byRunId.get(key)!.push(r);
-    }
-    // Latest run = most recent runAt
-    let latestRun: any[] = [];
-    let latestTime = 0;
-    for (const group of byRunId.values()) {
-        const maxTime = Math.max(...group.map((r: any) => new Date(r.runAt).getTime()));
-        if (maxTime > latestTime) {
-            latestTime = maxTime;
-            latestRun = group;
-        }
-    }
-    return latestRun;
+/** Points of `a` with a point of `b` close enough to give the same results. */
+function countOverlappingPoints(a: Array<{ lat: number; lng: number }>, b: Array<{ lat: number; lng: number }>): number {
+    return a.filter(pa => b.some(pb => haversine(pa.lat, pa.lng, pb.lat, pb.lng) <= SAME_AREA_KM)).length;
 }
 
-function calcAvgRank(results: any[]): number {
-    const ranked = results.filter(r => r.rank !== null);
-    if (ranked.length === 0) return 21;
-    return Math.round((ranked.reduce((sum: number, r: any) => sum + r.rank, 0) / ranked.length) * 10) / 10;
-}
-
-function countOverlappingPoints(a: any[], b: any[]): number {
-    const tolerance = 0.005; // ~500m
-    let count = 0;
-    for (const pa of a) {
-        for (const pb of b) {
-            if (Math.abs(pa.lat - pb.lat) < tolerance && Math.abs(pa.lng - pb.lng) < tolerance) {
-                count++;
-                break;
-            }
-        }
+function recommend(a: TrackedScan, b: TrackedScan, similarity: number): string {
+    if (similarity === 1) {
+        return `Both scans track "${a.keyword}" on the same area. Keep the one with the grid you need and delete the other, so the history stays in one place.`;
     }
-    return count;
-}
-
-function generateRecommendation(scanA: any, scanB: any, overlap: number, similarity: number): string {
-    if (similarity > 0.7 && overlap > 0.7) {
-        return `These scans have nearly identical keywords and coverage areas. Consider merging "${scanA.keyword}" and "${scanB.keyword}" into a single scan with a larger grid.`;
-    }
-    if (similarity > 0.5) {
-        return `Keywords "${scanA.keyword}" and "${scanB.keyword}" are similar. Consider differentiating your targeting or consolidating into one scan.`;
-    }
-    if (overlap > 0.5) {
-        return `These scans cover overlapping areas. Consider adjusting grid centers to reduce redundant coverage.`;
-    }
-    return `Minor overlap detected. Monitor both scans to ensure they serve distinct ranking insights.`;
+    const position = (scan: TrackedScan) => scan.run.summary.avgRank === null
+        ? 'is not in the results'
+        : `averages #${round(scan.run.summary.avgRank)} on ${Math.round(scan.run.summary.coverage)}% of the grid`;
+    return `The keywords are close and cover the same area: the business ${position(a)} for "${a.keyword}" and ${position(b)} for "${b.keyword}". If both move together, tracking one of them is enough.`;
 }
