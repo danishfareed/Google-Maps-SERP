@@ -25,6 +25,7 @@ interface ReviewAnalysisSummary {
     lastRunAt: string;
     collectedReviews: number;
     runCount: number;
+    collection: { carriedOver?: number } | null;
 }
 
 interface BusinessPreview {
@@ -192,7 +193,7 @@ export default function ReviewsPage() {
                             </div>
                         </div>
                         <DialogDescription id="confirm-business" className="text-xs">
-                            Collecting several hundred reviews takes a few minutes. It goes on when you leave this page, but not when you quit the app.
+                            Google currently shows only about 5 reviews to visitors who are not signed in, so expect a small sample. Each later run adds the reviews it can see and keeps the earlier ones. Collecting goes on when you leave this page, but not when you quit the app.
                         </DialogDescription>
                         {existing && (
                             <Notice tone="info">
@@ -253,6 +254,7 @@ function AnalysisRow({ analysis: a, busy, deleting, onRerun, onDelete }: {
     const { icon: StatusIcon, color, label } = STATUS[a.status] ?? STATUS.PENDING;
     const running = RUNNING.includes(a.status);
     const partial = a.collectedReviews > 0 && a.collectedReviews < a.totalReviews;
+    const kept = a.collection?.carriedOver ?? 0;
     return (
         <div className={`bg-white rounded-xl border border-gray-100 shadow-sm p-4 flex flex-col md:flex-row md:items-center gap-3 md:gap-4 ${deleting ? 'opacity-50' : ''}`}>
             <div className="flex items-center gap-2 md:w-40 shrink-0">
@@ -268,6 +270,7 @@ function AnalysisRow({ analysis: a, busy, deleting, onRerun, onDelete }: {
                     {partial
                         ? <span>{a.collectedReviews.toLocaleString()} of {a.totalReviews.toLocaleString()} reviews collected</span>
                         : (a.totalReviews || a.collectedReviews) > 0 && <span>{countReviews(a.totalReviews || a.collectedReviews)}</span>}
+                    {kept > 0 && <span>{(a.collectedReviews - kept).toLocaleString()} read in the last run</span>}
                     {a.runCount > 1 && <span>{a.runCount} runs</span>}
                     <span>{new Date(a.lastRunAt || a.createdAt).toLocaleDateString()}</span>
                 </div>

@@ -32,6 +32,7 @@ export type CollectionStop =
 
 export interface ReviewCollection {
     collected: number;
+    /** Review count shown by Google, 0 when it could not be read. */
     total: number;
     complete: boolean;
     limited: boolean;
@@ -214,6 +215,8 @@ async function waitForPlace(page: Page): Promise<string> {
         if (document.querySelector('h1.DUwDvf')?.textContent?.trim() || document.querySelector(reviewsTab)) return 'place';
         if (document.querySelector('div[role="feed"] a[href*="/maps/place/"]')) return 'list';
         if (/Google Maps can.t find/i.test(document.body?.innerText || '')) return 'none';
+        // A removed business turns into an empty panel over a map view. Links that carry a place ID can also lack the name, but not the data part
+        if (/^\/maps\/place\/\/@[^/]*\/?$/.test(location.pathname) && document.querySelector('h1.DUwDvf')) return 'none';
         return false;
     }, REVIEWS_TAB, { timeout: PLACE_TIMEOUT_MS, polling: 200 })
         .then(async (handle) => String(await handle.jsonValue()))
@@ -325,7 +328,7 @@ async function collectFromPage(page: Page, url: string, log: Log, options: Revie
 
     const collection: ReviewCollection = {
         collected: reviews.length,
-        total: Math.max(business.totalReviews, reviews.length),
+        total: business.totalReviews,
         complete: reason === 'COMPLETE',
         limited: reason === 'SIGN_IN_REQUIRED',
         reason,

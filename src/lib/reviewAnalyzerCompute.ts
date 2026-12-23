@@ -86,6 +86,9 @@ export function reviewerKey(review: { reviewerUrl?: string | null; reviewerName:
     return contributor ? `id:${contributor}` : `name:${review.reviewerName.toLowerCase().trim()}`;
 }
 
+/** Reviews read in this run. What earlier runs read says nothing about the owner replies of today. */
+export const readNow = <T extends ScrapedReview>(reviews: T[]): T[] => reviews.filter(r => !r.carriedOver);
+
 export const normalizeReviewText = (text?: string | null): string =>
     (text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
@@ -255,7 +258,8 @@ export function ratingShift(reviews: EnrichedReview[], isSelection = false): Rat
 export function computeOverview(reviews: EnrichedReview[], context: AnalysisContext): OverviewMetrics {
     const { counts, total, average: avgRating } = context.stars;
     const avgSentiment = mean(reviews.map(r => r.sentimentScore));
-    const responseRate = percent(reviews.filter(r => r.responseText).length, reviews.length);
+    const current = readNow(reviews);
+    const responseRate = percent(current.filter(r => r.responseText).length, current.length);
     const fakePercent = percent(reviews.filter(r => r.fakeScore >= SUSPICIOUS_THRESHOLD).length, reviews.length);
     const negativeRate = percent(counts[1] + counts[2], total);
 
@@ -269,7 +273,8 @@ export function computeOverview(reviews: EnrichedReview[], context: AnalysisCont
     let health = 50;
     health += (avgRating - 3) * 10;
     health += Math.max(-12, Math.min(12, avgSentiment * 15));
-    health += Math.min(responseRate / 4, 12);
+    // Replies count from 10 reviews read in this run on; with fewer, half the points are given
+    health += current.length >= 10 ? Math.min(responseRate / 4, 12) : 6;
     health -= fakePercent / 4;
     health += Math.max(-8, Math.min(8, nps / 10));
     health = Math.max(0, Math.min(100, health));
@@ -286,17 +291,20 @@ export function computeOverview(reviews: EnrichedReview[], context: AnalysisCont
         else if (nps < 0) weaknesses.push(`More detractors than promoters (estimated NPS ${nps})`);
         if (negativeRate > 20) risks.push(`${negativeRate.toFixed(0)}% of reviews are 1-2 stars`);
     }
+    if (current.length >= 10) {
+        const which = current.length < reviews.length ? 'the reviews read in this run' : 'reviews';
+        if (responseRate > 80) strengths.push(`Owner replies to ${responseRate.toFixed(0)}% of ${which}`);
+        else if (responseRate > 50) strengths.push(`Owner replies to more than half of the reviews${current.length < reviews.length ? ' read in this run' : ''} (${responseRate.toFixed(0)}%)`);
+        else if (responseRate < 30) weaknesses.push(`Owner replies to only ${responseRate.toFixed(0)}% of ${which}`);
+    }
     if (reviews.length >= 10) {
-        if (responseRate > 80) strengths.push(`Owner replies to ${responseRate.toFixed(0)}% of reviews`);
-        else if (responseRate > 50) strengths.push(`Owner replies to more than half of the reviews (${responseRate.toFixed(0)}%)`);
-        else if (responseRate < 30) weaknesses.push(`Owner replies to only ${responseRate.toFixed(0)}% of reviews`);
         if (avgSentiment > 0.4) strengths.push('Customers describe the business in clearly positive terms');
         else if (avgSentiment < -0.05) weaknesses.push('Negative sentiment outweighs positive sentiment');
         if (textRate > 70) strengths.push(`${textRate.toFixed(0)}% of reviews contain a written comment`);
         else if (textRate < 30) weaknesses.push(`Only ${textRate.toFixed(0)}% of reviews contain a written comment`);
         if (fakePercent > 10) risks.push(`${fakePercent.toFixed(0)}% of reviews show several suspicious signals`);
     }
-    const unresponded = reviews.filter(r => r.rating <= 2 && !r.responseText).length;
+    const unresponded = current.filter(r => r.rating <= 2 && !r.responseText).length;
     if (unresponded > 0) risks.push(`${unresponded} negative review${unresponded === 1 ? '' : 's'} without an owner reply`);
 
     const { direction } = ratingShift(reviews, context.coverage.isSelection);
@@ -449,7 +457,8 @@ const EMPATHY = /\b(sorry|apologi[sz]e|apologi[sz]es|apology|apologies|regret|un
 const RESOLUTION = /\b(contact us|reach out|call us|email us|e-?mail|get in touch|in touch|follow up|resolve|make (it|this|things) right|refund|compensat\w+|investigat\w+|look into|looking into|address (this|your|the)|addressing|opportunity to|replace|speak with you|discuss)\b/i;
 const DEFENSIVE = /\b(untrue|not true|false (claim|review|accusation|information)|incorrect|inaccurate|never happened|you are wrong|you're wrong|disagree|no record|our records (show|indicate)|fake review|lying|slander|defamat\w+|competitor)\b/i;
 
-export function computeResponses(reviews: EnrichedReview[], context: AnalysisContext): ResponseMetrics {
+export function computeResponses(all: EnrichedReview[], context: AnalysisContext): ResponseMetrics {
+    const reviews = readNow(all);
     const responded = reviews.filter(r => r.responseText?.trim());
     const negatives = reviews.filter(r => r.rating <= 2);
     const positives = reviews.filter(r => r.rating >= 4);
@@ -476,6 +485,8 @@ export function computeResponses(reviews: EnrichedReview[], context: AnalysisCon
         .sort((a, b) => (a.age?.minDays ?? Infinity) - (b.age?.minDays ?? Infinity) || a.rating - b.rating);
 
     return {
+        basis: reviews.length,
+        keptWithoutReply: all.filter(r => r.carriedOver && r.rating <= 2 && !r.responseText?.trim()).length,
         totalResponses: responded.length,
         responseRate: round(percent(responded.length, reviews.length), 1),
         responseRateNegative: rate(negatives),

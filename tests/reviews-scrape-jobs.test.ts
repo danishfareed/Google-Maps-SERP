@@ -1,18 +1,25 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const cleanup = await vi.hoisted(async () => (await import('./fixtures/engine/db')).useTemporaryDatabase());
-const google = vi.hoisted(() => ({ scrape: (async () => { throw new Error('not set'); }) as (url: string, log: (m: string) => void, o: { signal: AbortSignal }) => Promise<any> }));
+const google = vi.hoisted(() => ({
+    scrape: (async () => { throw new Error('not set'); }) as (url: string, log: (m: string) => void, o: { signal: AbortSignal }) => Promise<any>,
+    preview: (async () => { throw new Error('not set'); }) as () => Promise<any>,
+}));
 vi.mock('@/lib/reviewScraper', async (original) => ({
     ...await original<typeof import('@/lib/reviewScraper')>(),
     scrapeGoogleReviews: (url: string, log: (m: string) => void, options: { signal: AbortSignal }) => google.scrape(url, log, options),
+    previewGoogleBusiness: () => google.preview(),
 }));
 
+import { BrowserMissingError } from '@/lib/browser';
 import { prisma } from '@/lib/prisma';
+import { buildReviewReport, describeBasis } from '@/lib/reviewReport';
 import { createTables } from './fixtures/engine/db';
 import { ReviewScrapeError, type CollectionStop, type ScrapedReview } from '@/lib/reviewScraper';
 import { GET as listAnalyses, POST as startAnalysis } from '@/app/api/reviews/route';
 import { DELETE as deleteAnalysis, GET as getAnalysis } from '@/app/api/reviews/[id]/route';
 import { POST as rerunAnalysis } from '@/app/api/reviews/[id]/rerun/route';
+import { POST as preview } from '@/app/api/reviews/preview/route';
 
 const URL_ = 'https://www.google.com/maps/place/Test+Cafe/data=!4m2!3m1!1s0x1:0x2';
 const params = (id: string) => ({ params: Promise.resolve({ id }) });
@@ -152,7 +159,7 @@ describe('running again', () => {
             await events(await rerun(id));
         }
         const detail = await get(id);
-        expect(detail.snapshots.map((s: any) => [s.runId, s.totalReviews, s.ratingDistribution[5]])).toEqual([[`${id}-run1`, 45, 40], [`${id}-run2`, 49, 44]]);
+        expect(detail.snapshots.map((s: any) => [s.runId, s.totalReviews, s.ratingDistribution?.[5]])).toEqual([[`${id}-legacy`, 3, undefined], [`${id}-run1`, 45, 40], [`${id}-run2`, 49, 44]]);
 
         const report = JSON.parse(detail.analysisData);
         expect(report.coverage).toMatchObject({ collected: 5, total: 49, isPartial: true });
@@ -160,6 +167,73 @@ describe('running again', () => {
         const earlier = JSON.parse((await get(id, `?runId=${id}-run1`)).analysisData);
         expect(earlier.coverage.total).toBe(45);
         expect(earlier.ratings.distribution.find((d: any) => d.rating === 5).count).toBe(40);
+    });
+
+    it("keeps Google's figures of an analysis from an older version when it is run again", async () => {
+        const id = await legacyAnalysis(4);
+        await prisma.reviewAnalysis.update({ where: { id }, data: { totalReviews: 286, averageRating: 4.7 } });
+        google.scrape = async () => served([review(99)], 306, 'SIGN_IN_REQUIRED');
+        await events(await rerun(id));
+
+        const before = buildReviewReport(await get(id, `?runId=${id}-legacy`));
+        expect(before).toMatchObject({ googleRating: 4.7, googleTotal: 286, capturedAt: '2026-02-12T00:00:00.000Z' });
+        expect(JSON.parse((await get(id, `?runId=${id}-legacy`)).analysisData).coverage.total).toBe(286);
+        const now = buildReviewReport(await get(id));
+        expect(now).toMatchObject({ googleRating: 4.5, googleTotal: 306, change: { reviews: 20, averageBefore: 4.7, averageNow: 4.5 } });
+    });
+
+    it("never shows today's Google figures for an older run without its own", async () => {
+        const id = await legacyAnalysis(4);
+        google.scrape = async () => served([review(99)], 306, 'SIGN_IN_REQUIRED');
+        await events(await rerun(id));
+        const stored = JSON.parse((await row(id)).analysisData!);
+        await prisma.reviewAnalysis.update({ where: { id }, data: { analysisData: JSON.stringify({ ...stored, snapshots: stored.snapshots.slice(-1) }) } });
+
+        const older = buildReviewReport(await get(id, `?runId=${id}-legacy`));
+        expect(older).toMatchObject({ googleRating: null, googleTotal: null, change: null });
+        expect(describeBasis(older)).toBe("4 reviews (Google's total was not recorded)");
+        expect(buildReviewReport(await get(id))).toMatchObject({ googleRating: 4.5, googleTotal: 306 });
+    });
+
+    it('remembers when every kept review was last read, however often it runs', async () => {
+        const id = await legacyAnalysis(6);
+        google.scrape = async () => served([review(0), review(50)], 20, 'SIGN_IN_REQUIRED');
+        const seen = await events(await rerun(id));
+        expect(seen.at(-2).msg).toBe('Analysis complete. The report covers 7 of 20 reviews: 2 read now, 5 kept from earlier runs.');
+        google.scrape = async () => served([review(1)], 20, 'SIGN_IN_REQUIRED');
+        await events(await rerun(id));
+
+        const detail = await get(id);
+        const firstRerun = detail.runs[1].runAt;
+        const readAt = Object.fromEntries(detail.reviews.map((r: any) => [r.reviewerName, r.carriedOver ? r.readAt : 'now']));
+        expect(readAt).toEqual({
+            'Person 1': 'now', 'Person 0': firstRerun, 'Person 50': firstRerun,
+            ...Object.fromEntries([2, 3, 4, 5].map(n => [`Person ${n}`, '2026-02-12T00:00:00.000Z'])),
+        });
+        expect(buildReviewReport(detail).analysis.coverage).toMatchObject({ collected: 7, kept: 6, keptReadAt: { oldest: '2026-02-12T00:00:00.000Z', newest: firstRerun } });
+    });
+
+    it('counts a review as new only the first time it is seen', async () => {
+        const id = await legacyAnalysis(10);
+        google.scrape = async () => served([review(0), review(50)], 30, 'SIGN_IN_REQUIRED');
+        const newReviews = [];
+        for (let i = 0; i < 3; i++) {
+            await events(await rerun(id));
+            newReviews.push((await get(id)).collection.newReviews);
+        }
+        expect(newReviews).toEqual([1, 0, 0]);
+    });
+
+    it('says so when Google shows fewer reviews than are stored', async () => {
+        const id = await legacyAnalysis(60);
+        const result = served(many(0, 5), 55, 'SIGN_IN_REQUIRED');
+        google.scrape = async () => ({ ...result, collection: { ...result.collection, ratingDistribution: { 1: 5, 2: 0, 3: 0, 4: 0, 5: 50 } } });
+        const seen = await events(await rerun(id));
+        expect(seen.at(-2).msg).toBe('Analysis complete. The report covers 60 reviews (Google now shows 55, so some have been removed): 5 read now, 55 kept from earlier runs.');
+        const report = buildReviewReport(await get(id));
+        expect(report.googleTotal).toBe(55);
+        expect(report.analysis.overview.averageRating).toBe(4.64);
+        expect(report.analysis.ratings.distribution[0]).toMatchObject({ rating: 1, count: 5 });
     });
 
     it('does not grow when repeated', async () => {
@@ -231,6 +305,55 @@ describe('interrupted work', () => {
         expect(aborted).toBe(true);
         expect(await prisma.reviewAnalysis.count()).toBe(0);
         expect((await deleteAnalysis(new Request('http://localhost'), params(id))).status).toBe(404);
+    });
+});
+
+describe('analyses with unclean rows from an older version', () => {
+    /** Four reviews, two of them stored twice, and three fragments that are no reviews. */
+    async function uncleanAnalysis() {
+        const id = await legacyAnalysis(4);
+        const copies = many(0, 2).map((r, i) => ({ id: `${id}-copy${i}`, analysisId: id, reviewerName: r.reviewerName, reviewerUrl: r.reviewerUrl, rating: 4, text: r.text, publishedDate: '2 weeks ago' }));
+        const fragments = [0, 1, 2].map(i => ({ id: `${id}-junk${i}`, analysisId: id, reviewerName: 'ChZDSUhNMG9nS0VJQ0FnSUN', rating: 1, text: '0x880e2c:0x1f3a' }));
+        await prisma.review.createMany({ data: [...copies, ...fragments] });
+        await prisma.reviewAnalysis.update({ where: { id }, data: { totalReviews: 9 } });
+        return id;
+    }
+
+    it('lists the number of reviews that the report is based on', async () => {
+        await uncleanAnalysis();
+        expect((await (await listAnalyses()).json())[0]).toMatchObject({ collectedReviews: 4, totalReviews: 9 });
+    });
+
+    it('shows the same count in the timeline before and after a rerun', async () => {
+        const id = await uncleanAnalysis();
+        const detail = await get(id);
+        expect(detail).toMatchObject({ collectedReviews: 4, runs: [{ reviewCount: 4 }] });
+        expect(buildReviewReport(detail).reviews).toHaveLength(4);
+        expect((await get(id, '?limit=5&page=2')).pagination).toMatchObject({ total: 9, totalPages: 2, hasMore: false });
+
+        google.scrape = async () => served([review(99)], 12, 'SIGN_IN_REQUIRED');
+        await events(await rerun(id));
+        expect((await get(id)).runs.map((r: any) => r.reviewCount)).toEqual([4, 5]);
+        expect((await (await listAnalyses()).json())[0]).toMatchObject({ collectedReviews: 5 });
+    });
+});
+
+describe('looking up a business', () => {
+    const lookUp = () => preview(new Request('http://localhost/api/reviews/preview', { method: 'POST', body: JSON.stringify({ url: URL_ }) }));
+
+    it('gives the real reason when the browser is missing', async () => {
+        const missing = new BrowserMissingError();
+        google.preview = async () => { throw missing; };
+        const res = await lookUp();
+        expect(res.status).toBe(503);
+        expect(await res.json()).toEqual({ error: missing.message, code: 'BROWSER_MISSING' });
+    });
+
+    it('does not mistake other failures for it', async () => {
+        google.preview = async () => { throw new Error('Something else'); };
+        const res = await lookUp();
+        expect(res.status).toBe(500);
+        expect((await res.json()).code).toBeUndefined();
     });
 });
 

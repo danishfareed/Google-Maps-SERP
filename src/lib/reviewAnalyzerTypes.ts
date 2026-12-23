@@ -12,6 +12,8 @@ export interface ReviewCoverage {
     unreadableRemoved: number;         // rows that were not reviews (scraper noise)
     undated: number;                   // reviews without a usable date
     withText: number;
+    kept?: number;                     // reviews from earlier runs that this run could not see
+    keptReadAt?: { oldest: string; newest: string } | null;  // when the kept reviews were last read from Google
     confidence: 'NONE' | 'LOW' | 'MEDIUM' | 'HIGH';
     ratingSource?: 'google' | 'collected'; // star figures: Google's counts for all reviews, or the collected ones
     capturedAt: string;                // the moment all relative dates refer to
@@ -87,7 +89,10 @@ export interface RatingMetrics {
     ratingEntropy: number;             // information entropy of distribution
 }
 
+/** Based only on reviews read in this run: an older reading cannot tell whether the owner has replied since. */
 export interface ResponseMetrics {
+    basis?: number;                    // reviews read in this run
+    keptWithoutReply?: number;         // kept 1-2★ reviews that had no reply when they were last read
     totalResponses: number;
     responseRate: number;
     responseRateNegative: number | null;  // null when there are no such reviews

@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { toBranding, type Branding } from '@/lib/branding';
-import { getElectronLaunchDefaults, launchChromium } from '@/lib/browser';
+import { BrowserMissingError, getElectronLaunchDefaults, launchChromium } from '@/lib/browser';
 import { logger } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
 import { reportFileName } from '@/lib/reviewExport';
@@ -30,6 +30,9 @@ export async function GET(req: Request, context: { params: Promise<{ id: string 
             },
         });
     } catch (error: any) {
+        if (error instanceof BrowserMissingError) {
+            return NextResponse.json({ error: error.message, code: 'BROWSER_MISSING' }, { status: 503 });
+        }
         logger.error('Review report PDF error', 'REVIEWS', { error: error.message });
         return NextResponse.json({ error: 'Failed to create the PDF', details: error.message }, { status: 500 });
     }

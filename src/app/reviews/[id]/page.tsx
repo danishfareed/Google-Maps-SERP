@@ -10,7 +10,7 @@ import { ReviewReportView } from '@/components/reviews/ReviewReportView';
 import { useReviewJob } from '@/components/reviews/useReviewJob';
 import { Notice } from '@/components/scans/Notice';
 import { usePolling } from '@/components/scans/usePolling';
-import { buildReviewReport, countReviews, describeBasis, describeChange, type ReviewAnalysisDetail, type ReviewReport } from '@/lib/reviewReport';
+import { buildReviewReport, countReviews, describeBasis, describeChange, describeReading, readingCounts, type ReviewAnalysisDetail, type ReviewReport } from '@/lib/reviewReport';
 
 const RUNNING = ['PENDING', 'SCRAPING', 'ANALYZING'];
 
@@ -104,17 +104,19 @@ export default function ReviewResultsPage() {
 
 function Header({ detail, report, running, onRerun }: { detail: ReviewAnalysisDetail; report: ReviewReport | null; running: boolean; onRerun: () => void }) {
     const link = /^https?:\/\//.test(detail.businessUrl) ? detail.businessUrl : null;
+    const rating = report ? report.googleRating : detail.averageRating;
+    const reading = report ? describeReading(report) : '';
     return (
         <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
             <div className="min-w-0">
                 <BackLink />
                 <h1 dir="auto" className="text-xl font-bold text-gray-900 break-words mt-2">{detail.businessName}</h1>
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-gray-500 mt-1">
-                    {detail.averageRating > 0 && (
-                        <span className="flex items-center gap-1"><Star className="w-4 h-4 text-amber-400 fill-amber-400" /> {detail.averageRating.toFixed(1)} on Google</span>
+                    {rating !== null && rating > 0 && (
+                        <span className="flex items-center gap-1"><Star className="w-4 h-4 text-amber-400 fill-amber-400" /> {rating.toFixed(1)} on Google</span>
                     )}
                     {report ? <span>{describeBasis(report)}</span> : detail.totalReviews > 0 && <span>{countReviews(detail.totalReviews)} on Google</span>}
-                    {report && <span title={new Date(report.capturedAt).toLocaleString()}>Read on {new Date(report.capturedAt).toLocaleDateString()}</span>}
+                    {report && <span title={new Date(report.capturedAt).toLocaleString()}>{reading[0].toUpperCase() + reading.slice(1)}</span>}
                     {link && <a href={link} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 text-blue-700 hover:underline">Open in Google Maps <ExternalLink className="w-3 h-3" /></a>}
                 </div>
             </div>
@@ -139,7 +141,8 @@ function CoverageNote({ report, message }: { report: ReviewReport; message?: str
         coverage.unreadableRemoved ? `${coverage.unreadableRemoved.toLocaleString()} unreadable rows` : '',
         coverage.duplicatesRemoved ? `${coverage.duplicatesRemoved.toLocaleString()} duplicates` : '',
     ].filter(Boolean).join(' and ');
-    if (!coverage.isPartial && !removed && coverage.confidence !== 'LOW') return null;
+    const { kept } = readingCounts(report);
+    if (!coverage.isPartial && !removed && !kept && coverage.confidence !== 'LOW') return null;
 
     return (
         <div className="mb-6 space-y-3">
@@ -152,6 +155,11 @@ function CoverageNote({ report, message }: { report: ReviewReport; message?: str
                         {coverage.ratingSource === 'google' && " Average, star distribution and NPS use Google's counts for all reviews."}
                     </p>
                 </div>
+            )}
+            {kept > 0 && (
+                <Notice tone="warning">
+                    {describeReading(report)}. The kept ones may have been edited, answered or removed since then. They are marked in the list below, and the reply figures leave them out.
+                </Notice>
             )}
             {!coverage.isPartial && coverage.confidence === 'LOW' && <Notice tone="info">Based on only {countReviews(coverage.collected)}: treat the figures as a first impression.</Notice>}
             {removed && <Notice tone="info">{removed} from an older version of the collector are left out of this report. Rerun the analysis for a clean set.</Notice>}
@@ -177,7 +185,7 @@ function Runs({ detail, report, switchingTo, onSelect }: { detail: ReviewAnalysi
                         >
                             {switchingTo === run.runId ? <Loader2 className="w-3 h-3 animate-spin" /> : <CalendarDays className="w-3 h-3" />}
                             {new Date(run.runAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
-                            <span className={active ? 'text-violet-100' : 'text-gray-500'}>{countReviews(run.runId === detail.activeRunId && report?.reviews.length || run.reviewCount)}</span>
+                            <span className={active ? 'text-violet-100' : 'text-gray-500'}>{countReviews(run.reviewCount)}</span>
                         </button>
                     );
                 })}

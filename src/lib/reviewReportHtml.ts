@@ -7,7 +7,8 @@
 
 import { DEFAULT_BRANDING, inkColor, textColorOn, type Branding } from './branding';
 import {
-    describeBasis, describeChange, formatPercent, formatSigned, newestFirst, reviewFlow, stars, type ReportReview, type ReviewReport
+    countReviews, describeBasis, describeChange, describeReading, describeReplyBasis, formatPercent, formatSigned, longDate, newestFirst,
+    readingCounts, reviewFlow, stars, type ReportReview, type ReviewReport
 } from './reviewReport';
 
 const LISTED_REVIEWS = 100;
@@ -18,14 +19,15 @@ export const escapeHtml = (value: unknown): string => String(value ?? '')
 
 const esc = escapeHtml;
 const shorten = (text: string, max = MAX_TEXT) => text.length > max ? `${text.slice(0, max).trimEnd().toWellFormed()}...` : text;
-const longDate = (iso: string) => new Date(iso).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
 const many = (n: number, one: string, more = `${one}s`) => `${n.toLocaleString('en-US')} ${n === 1 ? one : more}`;
 
 export function buildReviewReportHtml(report: ReviewReport, branding: Branding = DEFAULT_BRANDING): string {
     const { analysis, reviews } = report;
     const { overview, sentiment, ratings, responses, legitimacy, content, temporal, actions, competitive, coverage } = analysis;
     const flow = reviewFlow(report);
-    const unanswered = newestFirst(reviews.filter(r => r.rating <= 2 && !r.responseText), report.capturedAt);
+    const { now, kept } = readingCounts(report);
+    const replyBasis = describeReplyBasis(report);
+    const unanswered = newestFirst(reviews.filter(r => r.rating <= 2 && !r.responseText && !r.carriedOver), report.capturedAt);
     const flagged = reviews.filter(r => r.isLikelyFake).sort((a, b) => b.fakeScore - a.fakeScore);
     const listed = newestFirst(reviews, report.capturedAt).slice(0, LISTED_REVIEWS);
 
@@ -34,7 +36,7 @@ export function buildReviewReportHtml(report: ReviewReport, branding: Branding =
         section('Key figures', tiles([
             ['Health score', `${overview.healthScore}/100`, overview.gradeLabel],
             ['Average rating', overview.averageRating.toFixed(2), report.googleRating ? `${report.googleRating.toFixed(1)} shown on Google` : ''],
-            ['Replies', formatPercent(overview.responseRate), `${formatPercent(responses.responseRateNegative)} of 1-2★ reviews`],
+            ['Replies', formatPercent(overview.responseRate), kept ? `of the ${countReviews(now)} read in this run` : `${formatPercent(responses.responseRateNegative)} of 1-2★ reviews`],
             ['Sentiment', sentiment.overallLabel, `${formatSigned(overview.sentimentScore)} on a scale of -1 to +1`],
             ['Promoter score', formatSigned(overview.netPromoterScore), 'NPS estimate from the stars'],
             ['Momentum', overview.reputationMomentum, 'last three months'],
@@ -50,18 +52,13 @@ export function buildReviewReportHtml(report: ReviewReport, branding: Branding =
             <p class="muted">${coverage?.ratingSource === 'google' ? "Google's own counts for all reviews." : `Counted from the ${reviews.length.toLocaleString('en-US')} collected reviews.`}
             ${flow.weightedRating === null ? '' : `Weighted towards recent reviews the rating is ${flow.weightedRating}. `}Trend: ${esc(ratings.improvingOrDeclining.toLowerCase())}.</p>`, true),
         reviewsOverTime(report),
-        section('What customers talk about', `<div class="columns">${themes('Praise', content.praiseThemes, 'good')}${themes('Criticism', content.complaintThemes, 'bad')}</div>
-            ${sentiment.aspectSentiments.length ? `<table><thead><tr><th>Aspect</th><th>Positive</th><th>Negative</th><th>Neutral</th></tr></thead><tbody>${sentiment.aspectSentiments.map(a =>
-                `<tr><td>${esc(a.aspect)}</td><td>${a.positive}</td><td>${a.negative}</td><td>${a.neutral}</td></tr>`).join('')}</tbody></table>` : ''}
-            ${chips('Keywords', content.topKeywords.slice(0, 24).map(k => [`${k.word} ${k.count}`, k.sentiment]))}
-            ${chips('People mentioned', (content.staffMentions ?? []).map(s => [`${s.name}: ${many(s.count, 'review')}, ${s.avgRating}★`, 'neutral']))}
-            ${chips('Topics listed by Google', report.topics.slice(0, 12).map(t => [`${t.label} ${t.count}`, 'neutral']))}`),
-        section('Owner replies', responses.totalResponses === 0 ? '<p>The owner has not replied to any of these reviews.</p>' : tiles([
-            ['Replies', responses.totalResponses.toLocaleString('en-US'), `${formatPercent(responses.responseRate)} of reviews`],
+        section('What customers talk about', topics(report) || '<p>Not enough written reviews to find topics.</p>'),
+        section('Owner replies', (responses.totalResponses === 0 ? `<p>The owner has not replied to any of ${kept ? `the ${countReviews(now)} read in this run` : 'these reviews'}.</p>` : tiles([
+            ['Replies', responses.totalResponses.toLocaleString('en-US'), `${formatPercent(responses.responseRate)} of ${kept ? `the ${countReviews(now)} read in this run` : 'reviews'}`],
             ['Response time', responses.averageResponseTime.replace(/\s*\(.*\)$/, ''), responses.averageResponseTime.match(/\((.*)\)$/)?.[1] ?? ''],
             ['Names the reviewer', formatPercent(responses.personalizedRate), 'of replies'],
             ['Repeated text', formatPercent(responses.templateDetectionRate), 'of replies reuse sentences'],
-        ]), true),
+        ])) + (replyBasis ? `<p class="muted">${esc(replyBasis)}</p>` : ''), true),
         competitive.industryBenchmark.length && section('Recommended targets', `<table><thead><tr><th>Figure</th><th>This profile</th><th>Target</th><th></th></tr></thead><tbody>${competitive.industryBenchmark.map(b =>
             `<tr><td>${esc(b.metric)}</td><td>${b.yours}</td><td>${b.benchmark}</td><td class="${b.yours >= b.benchmark ? 'good' : 'bad'}">${esc(b.verdict)}</td></tr>`).join('')}</tbody></table>
             <p class="muted">Rules of thumb for a healthy profile, not measured industry averages.</p>`, true),
@@ -86,9 +83,10 @@ const sender = ({ companyName, supportEmail }: Branding) =>
 function header(report: ReviewReport, { companyName, logo }: Branding): string {
     const { coverage } = report.analysis;
     return `<header>${logo ? `<img src="${esc(logo)}" alt="${esc(companyName)}">` : ''}<p class="kicker">${esc(companyName)} · Google review report</p><h1 dir="auto">${esc(report.businessName)}</h1>
-        <p>${esc(describeBasis(report))}, read on ${esc(longDate(report.capturedAt))}</p>
+        <p>${esc(describeBasis(report))}${readingCounts(report).kept ? ':' : ','} ${esc(describeReading(report))}</p>
         ${report.change ? `<p>Since ${esc(longDate(report.change.since))}: ${esc(describeChange(report.change))}</p>` : ''}
         ${coverage?.isPartial ? '<p class="notice">Only part of the reviews could be collected. Treat topics, sentiment and trends as a sample.</p>' : ''}
+        ${coverage?.kept ? '<p class="notice">Reviews kept from earlier runs may have been edited, answered or removed since they were last read. They are marked below.</p>' : ''}
         ${coverage?.confidence === 'LOW' ? '<p class="notice">Fewer than ten reviews: the figures are a first impression only.</p>' : ''}</header>`;
 }
 
@@ -109,6 +107,18 @@ const themes = (title: string, items: { theme: string; count: number; examples: 
 const chips = (title: string, items: [string, string][]) =>
     items.length ? `<h3>${esc(title)}</h3><p class="chips">${items.map(([text, tone]) => `<span class="${tone === 'positive' ? 'good' : tone === 'negative' ? 'bad' : ''}">${esc(text)}</span>`).join(' ')}</p>` : '';
 
+function topics({ analysis: { content, sentiment }, topics: listed }: ReviewReport): string {
+    const found = themes('Praise', content.praiseThemes, 'good') + themes('Criticism', content.complaintThemes, 'bad');
+    return [
+        found && `<div class="columns">${found}</div>`,
+        sentiment.aspectSentiments.length > 0 && `<table><thead><tr><th>Aspect</th><th>Positive</th><th>Negative</th><th>Neutral</th></tr></thead><tbody>${sentiment.aspectSentiments.map(a =>
+            `<tr><td>${esc(a.aspect)}</td><td>${a.positive}</td><td>${a.negative}</td><td>${a.neutral}</td></tr>`).join('')}</tbody></table>`,
+        chips('Keywords', content.topKeywords.slice(0, 24).map(k => [`${k.word} ${k.count}`, k.sentiment])),
+        chips('People mentioned', (content.staffMentions ?? []).map(s => [`${s.name}: ${many(s.count, 'review')}, ${s.avgRating}★`, 'neutral'])),
+        chips('Topics listed by Google', listed.slice(0, 12).map(t => [`${t.label} ${t.count}`, 'neutral'])),
+    ].filter(Boolean).join('');
+}
+
 function reviewsOverTime({ analysis: { temporal, coverage } }: ReviewReport): string {
     const months = temporal.reviewsPerMonth;
     const years = temporal.reviewsPerYear ?? [];
@@ -127,6 +137,7 @@ function reviewCard(review: ReportReview, note = ''): string {
     return `<article class="card"><div class="row"><strong dir="auto">${esc(review.reviewerName)}</strong><span><span class="stars">${stars(review.rating)}</span> ${esc(review.publishedDate ?? '')}</span></div>
         ${review.text ? `<p dir="auto">${esc(shorten(review.text))}</p>` : '<p class="muted">Stars only, no text</p>'}
         ${note ? `<p class="muted">${esc(note)}</p>` : ''}
+        ${review.carriedOver ? `<p class="muted">Kept from an earlier run${review.readAt ? `, last read ${esc(longDate(review.readAt))}` : ''}${review.responseText ? '' : '. No owner reply at that time.'}</p>` : ''}
         ${review.responseText ? `<blockquote dir="auto"><strong>Owner reply:</strong> ${esc(shorten(review.responseText))}</blockquote>` : ''}</article>`;
 }
 
@@ -150,6 +161,7 @@ h3 { font-size: 11px; margin: 8px 0 4px; break-after: avoid; }
 .lead { font-weight: 600; margin-bottom: 8px; }
 .muted { color: #6b7280; }
 .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.tiles + .muted { margin-top: 6px; }
 .tile { border: 1px solid #e5e7eb; border-radius: 8px; padding: 8px 10px; break-inside: avoid; }
 .tile span, .tile em { display: block; font-size: 9px; color: #6b7280; font-style: normal; }
 .tile strong { display: block; font-size: 15px; line-height: 1.35; }

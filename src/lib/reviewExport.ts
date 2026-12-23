@@ -7,7 +7,10 @@
 
 import { loadBranding } from './branding';
 import type { Workbook, Worksheet } from 'exceljs';
-import { describeChange, newestFirst, reviewDate, reviewFlow, type ReportReview, type ReviewReport } from './reviewReport';
+import { isoDay } from './exportReport';
+import {
+    describeChange, describeReading, describeReplyBasis, lastReadAt, longDate, newestFirst, readingCounts, reviewDate, reviewFlow, type ReportReview, type ReviewReport
+} from './reviewReport';
 
 const EXCEL_CELL_LIMIT = 32_767;
 const VIOLET = 'FF6D28D9';
@@ -52,11 +55,13 @@ export async function buildReviewWorkbook(report: ReviewReport): Promise<Workboo
 function addSummarySheet(workbook: Workbook, report: ReviewReport) {
     const { overview, ratings, sentiment, responses, legitimacy, temporal, coverage } = report.analysis;
     const flow = reviewFlow(report);
+    const { now, kept } = readingCounts(report);
+    const replyBasis = describeReplyBasis(report) ?? undefined;
     const sheet = workbook.addWorksheet('Executive Summary');
     sheet.columns = [{ width: 38 }, { width: 30 }, { width: 70 }];
 
     sheet.addRow([excelText(`${report.businessName}: Google review report`)]).font = { bold: true, size: 16, color: { argb: VIOLET } };
-    sheet.addRow([`Reviews read on ${new Date(report.capturedAt).toLocaleDateString()}, exported on ${new Date().toLocaleDateString()}`]).font = { color: { argb: 'FF6B7280' } };
+    sheet.addRow([`Reviews${kept ? ':' : ''} ${describeReading(report)}. Exported on ${longDate(new Date().toISOString())}.`]).font = { color: { argb: 'FF6B7280' } };
 
     const section = (title: string) => {
         sheet.addRow([]);
@@ -75,8 +80,13 @@ function addSummarySheet(workbook: Workbook, report: ReviewReport) {
     const OF_100 = '0"/100"';
 
     section('Data basis');
-    metric('Reviews on Google', report.googleTotal);
-    metric('Reviews in this report', coverage?.collected ?? report.reviews.length);
+    metric('Reviews on Google', report.googleTotal, undefined, report.googleTotal === null ? 'Not recorded for this run.'
+        : kept && report.googleTotal < now + kept ? 'Fewer than in this report, so some have been removed from Google.' : undefined);
+    metric('Reviews in this report', now + kept);
+    if (kept) {
+        metric('Read in this run', now);
+        metric('Kept from earlier runs', kept, undefined, 'They may have been edited, answered or removed since. The sheet "All Reviews" shows when each was last read.');
+    }
     metric('Coverage', coverage?.percentage, PERCENT, coverage?.isPartial ? 'Only part of the reviews could be collected. Treat topics, sentiment and trends as a sample.' : undefined);
     if (coverage?.ratingSource === 'google') metric('Star figures', "Google's own counts", undefined, 'Cover all reviews, not only the collected ones.');
     if (coverage?.duplicatesRemoved) metric('Duplicates left out', coverage.duplicatesRemoved);
@@ -90,7 +100,7 @@ function addSummarySheet(workbook: Workbook, report: ReviewReport) {
     metric('Grade', overview.gradeLabel);
     metric('Net Promoter Score (estimate)', overview.netPromoterScore, undefined, '5★ minus 1-3★ reviews, in percent of all reviews.');
     metric('Customer satisfaction index', overview.customerSatisfactionIndex, OF_100, 'All 1★ = 0, all 5★ = 100.');
-    metric('Response rate', overview.responseRate, PERCENT);
+    metric('Response rate', overview.responseRate, PERCENT, replyBasis);
     metric('Suspicious reviews', overview.fakeReviewPercentage, PERCENT);
     metric('Momentum', overview.reputationMomentum, undefined, 'Last three months compared with before.');
     metric('Average sentiment', overview.sentimentScore, '0.000', 'From -1 to +1.');
@@ -113,7 +123,7 @@ function addSummarySheet(workbook: Workbook, report: ReviewReport) {
     metric('Text contradicts stars', sentiment.sarcasmSuspectCount);
 
     section('Owner replies');
-    metric('Replies', responses.totalResponses);
+    metric('Replies', responses.totalResponses, undefined, replyBasis);
     metric('Response rate, 1-2★ reviews', responses.responseRateNegative, PERCENT);
     metric('Response rate, 4-5★ reviews', responses.responseRatePositive, PERCENT);
     metric('Response time', responses.averageResponseTime);
@@ -136,6 +146,14 @@ function addSummarySheet(workbook: Workbook, report: ReviewReport) {
     if (temporal.seasonalPattern) metric('Season', temporal.seasonalPattern);
 }
 
+/** Google did not show the age of a kept review in this run; the one on it is calculated. */
+const shownAge = (r: ReportReview) => r.carriedOver ? null : r.publishedDate;
+
+function lastReadDay(review: ReportReview, report: ReviewReport): string {
+    const readAt = lastReadAt(review, report.capturedAt);
+    return readAt ? isoDay(new Date(readAt)) : 'Unknown';
+}
+
 function addReviewsSheet(workbook: Workbook, report: ReviewReport) {
     const sheet = workbook.addWorksheet('All Reviews', { views: [{ state: 'frozen', ySplit: 1 }] });
     sheet.columns = [
@@ -145,6 +163,8 @@ function addReviewsSheet(workbook: Workbook, report: ReviewReport) {
         { header: 'Date', key: 'date', width: 12, style: { numFmt: 'yyyy-mm-dd' } },
         { header: 'Date Precision', key: 'precision', width: 14 },
         { header: 'Shown on Google', key: 'published', width: 18 },
+        { header: 'Read in This Run', key: 'readNow', width: 16 },
+        { header: 'Last Read', key: 'lastRead', width: 12 },
         { header: 'Sentiment', key: 'sentiment', width: 12 },
         { header: 'Sentiment Score', key: 'sentimentScore', width: 15 },
         { header: 'Suspicion Score', key: 'fakeScore', width: 15 },
@@ -161,7 +181,8 @@ function addReviewsSheet(workbook: Workbook, report: ReviewReport) {
         const dated = reviewDate(r, report.capturedAt);
         const row = sheet.addRow({
             name: excelText(r.reviewerName), rating: r.rating, text: excelText(r.text),
-            date: dated?.date ?? null, precision: dated?.precision ?? '', published: r.publishedDate ?? '',
+            date: dated?.date ?? null, precision: dated?.precision ?? '', published: shownAge(r) ?? '',
+            readNow: r.carriedOver ? 'No' : 'Yes', lastRead: lastReadDay(r, report),
             sentiment: r.sentimentLabel, sentimentScore: r.sentimentScore,
             fakeScore: r.fakeScore, flagged: r.isLikelyFake ? 'Yes' : 'No',
             response: excelText(r.responseText), responseDate: r.responseDate ?? '',
@@ -275,7 +296,9 @@ export function buildReviewCsv(report: ReviewReport): string {
         ['Review Text', r => r.text],
         ['Date', r => reviewDate(r, report.capturedAt)?.date.toISOString().slice(0, 10)],
         ['Date Precision', r => reviewDate(r, report.capturedAt)?.precision],
-        ['Shown on Google', r => r.publishedDate],
+        ['Shown on Google', shownAge],
+        ['Read in This Run', r => r.carriedOver ? 'No' : 'Yes'],
+        ['Last Read', r => lastReadDay(r, report)],
         ['Sentiment', r => r.sentimentLabel],
         ['Sentiment Score', r => r.sentimentScore],
         ['Suspicion Score', r => r.fakeScore],
@@ -295,12 +318,16 @@ export function buildReviewCsv(report: ReviewReport): string {
 
 export function buildReviewJson(report: ReviewReport) {
     const { coverage, ...metrics } = report.analysis;
+    const { now, kept } = readingCounts(report);
     return {
         metadata: {
             businessName: report.businessName,
             businessUrl: report.businessUrl,
             totalReviews: report.googleTotal,
             averageRating: report.googleRating,
+            reviewsReadInThisRun: now,
+            reviewsKeptFromEarlierRuns: kept,
+            replyBasis: describeReplyBasis(report),
             analysisDate: report.capturedAt,
             exportDate: new Date().toISOString(),
             generatedBy: 'GBP Rank Tracker',
@@ -320,6 +347,8 @@ export function buildReviewJson(report: ReviewReport) {
                 publishedDate: r.publishedDate ?? null,
                 date: dated?.date.toISOString() ?? null,
                 datePrecision: dated?.precision ?? null,
+                readInThisRun: !r.carriedOver,
+                lastReadAt: lastReadAt(r, report.capturedAt),
                 responseText: r.responseText ?? null,
                 responseDate: r.responseDate ?? null,
                 sentimentLabel: r.sentimentLabel,
@@ -341,7 +370,7 @@ export function buildReviewJson(report: ReviewReport) {
 /** Keeps letters of every script, so a Japanese or Arabic name stays recognisable. */
 export function reportFileName(report: ReviewReport, extension: string): string {
     const name = report.businessName.replace(/[^\p{L}\p{M}\p{N}]+/gu, '_').replace(/^_+|_+$/g, '').slice(0, 80).toWellFormed() || 'reviews';
-    return `${name}_reviews_${report.capturedAt.slice(0, 10)}.${extension}`;
+    return `${name}_reviews_${isoDay(new Date(report.capturedAt))}.${extension}`;
 }
 
 export async function exportReviewsToXLSX(report: ReviewReport) {

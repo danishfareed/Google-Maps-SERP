@@ -3,7 +3,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { logger } from '@/lib/logger';
 import { businessNameFromUrl, parseBusinessUrl } from '@/lib/reviewParse';
-import { claimReviewJob, parseStoredDate, progressError, recoverInterruptedReviews, releaseReviewJob, streamReviewJob } from '@/lib/reviewJobs';
+import { claimReviewJob, countOldRun, parseStoredDate, progressError, recoverInterruptedReviews, releaseReviewJob, streamReviewJob } from '@/lib/reviewJobs';
 
 export async function GET() {
     try {
@@ -20,29 +20,32 @@ export async function GET() {
                 status: true,
                 error: true,
                 createdAt: true,
+                currentRunId: true,
             }
         });
 
         // Read only the collection summary; the full reports are large and this list is polled
-        const extras = await prisma.$queryRaw<{ id: string; collection: string | null; collected: bigint; runs: bigint; lastRunAt: string | null }[]>`
+        const extras = await prisma.$queryRaw<{ id: string; collection: string | null; collected: bigint | null; hasReviews: bigint; runs: bigint; lastRunAt: string | null }[]>`
             SELECT a.id,
                    CASE WHEN json_valid(a.analysisData) THEN json_extract(a.analysisData, '$.collection') END AS collection,
-                   (SELECT COUNT(*) FROM Review r WHERE r.analysisId = a.id AND r.runId IS a.currentRunId) AS collected,
+                   CASE WHEN json_valid(a.analysisData) THEN json_extract(a.analysisData, '$.coverage.collected') END AS collected,
+                   EXISTS (SELECT 1 FROM Review r WHERE r.analysisId = a.id AND r.runId IS a.currentRunId) AS hasReviews,
                    (SELECT COUNT(DISTINCT COALESCE(r.runId, '')) FROM Review r WHERE r.analysisId = a.id) AS runs,
                    (SELECT CAST(r.runAt AS TEXT) FROM Review r WHERE r.analysisId = a.id AND r.runId = a.currentRunId LIMIT 1) AS lastRunAt
             FROM ReviewAnalysis a`;
         const byId = new Map(extras.map(e => [e.id, e]));
 
-        return NextResponse.json(analyses.map(a => {
+        return NextResponse.json(await Promise.all(analyses.map(async ({ currentRunId, ...a }) => {
             const extra = byId.get(a.id);
             return {
                 ...a,
-                collectedReviews: Number(extra?.collected ?? 0),
+                // Reports of older versions do not say how many reviews they are based on
+                collectedReviews: !extra?.hasReviews ? 0 : Number(extra.collected ?? await countOldRun(a.id, currentRunId)),
                 runCount: Number(extra?.runs ?? 0),
                 lastRunAt: (parseStoredDate(extra?.lastRunAt ?? null) ?? a.createdAt).toISOString(),
                 collection: extra?.collection ? JSON.parse(extra.collection) : null,
             };
-        }));
+        })));
     } catch (error: any) {
         logger.error('Reviews GET error', 'REVIEWS', { error: error.message });
         return NextResponse.json({ error: 'Failed to fetch reviews' }, { status: 500 });
