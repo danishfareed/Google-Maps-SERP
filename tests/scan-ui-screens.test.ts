@@ -220,6 +220,17 @@ describe.skipIf(!browser)('screens', { concurrent: true, timeout: 90_000 }, () =
             await page.getByLabel('Search Term').waitFor();
             expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
 
+            // Continue goes to the field that is missing
+            const missing = () => page.evaluate((bar) => {
+                const { top, bottom } = document.activeElement!.getBoundingClientRect();
+                return { id: document.activeElement!.id, visible: top >= bar && bottom <= window.innerHeight };
+            }, BAR);
+            await page.getByRole('button', { name: 'Continue' }).click();
+            await expect.poll(missing).toEqual({ id: 'keyword', visible: true });
+            await page.getByLabel('Search Term').fill('plumber');
+            await page.getByRole('button', { name: 'Continue' }).click();
+            await expect.poll(missing).toEqual({ id: 'address', visible: true });
+
             await toGrid(page);
             await expect.poll(focused).toEqual({ text: 'Grid Configuration', visible: true });
             await page.getByRole('button', { name: 'Continue' }).click();

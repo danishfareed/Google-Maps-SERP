@@ -377,6 +377,15 @@ export default function NewScanClient({ copyFromScanId }: { copyFromScanId?: str
     const noticeRef = useRef<HTMLDivElement>(null);
     useEffect(() => { noticeRef.current?.scrollIntoView({ block: 'nearest' }); }, [notice]);
 
+    // Go to the first field that needs attention; on a phone it is out of view
+    const [refusals, setRefusals] = useState(0);
+    useEffect(() => {
+        if (refusals === 0) return;
+        const field = document.querySelector<HTMLElement>('[aria-invalid="true"]');
+        field?.focus({ preventScroll: true });
+        field?.scrollIntoView({ block: 'center' });
+    }, [refusals]);
+
     const goToStep = (step: number) => {
         setNotice(null);
         setCurrentStep(step);
@@ -393,7 +402,10 @@ export default function NewScanClient({ copyFromScanId }: { copyFromScanId?: str
             // An address that was typed but never looked up would scan the previous location.
             const located = location !== null && address === (resolvedAddress ?? address);
             const ready = (located && (resolvedAddress !== null || !address.trim())) || await geocode();
-            if (errors.keyword || errors.business || !ready) return;
+            if (errors.keyword || errors.business || !ready) {
+                setRefusals(n => n + 1);
+                return;
+            }
         }
         setCurrentStep(s => Math.min(s + 1, 3));
     };
