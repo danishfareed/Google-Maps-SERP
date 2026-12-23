@@ -2,6 +2,7 @@ import { cva, type VariantProps } from 'class-variance-authority';
 import { forwardRef } from 'react';
 import { Slot } from '@radix-ui/react-slot';
 import { Loader2 } from 'lucide-react';
+import { cn } from '@/lib/utils';
 
 // ============= BUTTON =============
 const buttonVariants = cva(
@@ -38,18 +39,20 @@ export interface ButtonProps
 }
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
-    ({ className, variant, size, asChild = false, isLoading = false, children, ...props }, ref) => {
-        const Comp = asChild ? Slot : 'button';
+    ({ className, variant, size, asChild = false, isLoading = false, disabled, children, ...props }, ref) => {
+        const classes = cn(buttonVariants({ variant, size }), className);
+        if (asChild) return <Slot className={classes} ref={ref} {...props}>{children}</Slot>;
         return (
-            <Comp
-                className={buttonVariants({ variant, size, className })}
+            <button
+                className={classes}
                 ref={ref}
-                disabled={isLoading || props.disabled}
                 {...props}
+                disabled={isLoading || disabled}
+                aria-busy={isLoading || undefined}
             >
                 {isLoading && <Loader2 className="w-4 h-4 animate-spin" />}
                 {children}
-            </Comp>
+            </button>
         );
     }
 );
@@ -58,7 +61,7 @@ Button.displayName = 'Button';
 // ============= CARD =============
 export function Card({
     children,
-    className = '',
+    className,
     noPadding = false,
 }: {
     children: React.ReactNode;
@@ -66,7 +69,7 @@ export function Card({
     noPadding?: boolean;
 }) {
     return (
-        <div className={`bg-white border border-gray-200 rounded-xl card-shadow ${className}`}>
+        <div className={cn('bg-white border border-gray-200 rounded-xl card-shadow', className)}>
             {noPadding ? children : <div className="p-6">{children}</div>}
         </div>
     );
@@ -94,7 +97,7 @@ const badgeVariants = cva(
 
 export function Badge({ children, variant, className }: { children: React.ReactNode, variant?: VariantProps<typeof badgeVariants>['variant'], className?: string }) {
     return (
-        <span className={badgeVariants({ variant, className })}>
+        <span className={cn(badgeVariants({ variant }), className)}>
             {children}
         </span>
     );
@@ -113,16 +116,16 @@ export const Input = forwardRef<
                 </div>
             )}
             <input
-                className={`
-          flex h-10 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 
-          file:border-0 file:bg-transparent file:text-sm file:font-medium 
-          placeholder:text-gray-400 
-          focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent
-          disabled:cursor-not-allowed disabled:opacity-50
-          transition-all duration-200
-          ${icon ? 'pl-10' : ''}
-          ${className}
-        `}
+                className={cn(
+                    'flex h-10 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900',
+                    'file:border-0 file:bg-transparent file:text-sm file:font-medium',
+                    'placeholder:text-gray-400',
+                    'focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent',
+                    'disabled:cursor-not-allowed disabled:opacity-50',
+                    'transition-all duration-200',
+                    icon && 'pl-10',
+                    className
+                )}
                 ref={ref}
                 {...props}
             />
@@ -144,14 +147,14 @@ export const Select = forwardRef<
                 </div>
             )}
             <select
-                className={`
-          flex h-10 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900
-          focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent
-          disabled:cursor-not-allowed disabled:opacity-50
-          appearance-none cursor-pointer
-          ${icon ? 'pl-10' : ''}
-          ${className}
-        `}
+                className={cn(
+                    'flex h-10 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 pr-9 text-sm text-gray-900',
+                    'focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent',
+                    'disabled:cursor-not-allowed disabled:opacity-50',
+                    'appearance-none cursor-pointer',
+                    icon && 'pl-10',
+                    className
+                )}
                 ref={ref}
                 {...props}
             >
@@ -179,7 +182,7 @@ export function Progress({
     size?: 'sm' | 'default';
     color?: 'green' | 'blue' | 'yellow' | 'red';
 }) {
-    const percentage = Math.round((value / max) * 100);
+    const percentage = max > 0 ? Math.min(100, Math.max(0, Math.round((value / max) * 100))) : 0;
     const h = size === 'sm' ? 'h-1.5' : 'h-2.5';
     const bg = {
         green: 'bg-green-500',
@@ -189,7 +192,13 @@ export function Progress({
     }[color];
 
     return (
-        <div className={`w-full bg-gray-100 rounded-full overflow-hidden ${h}`}>
+        <div
+            role="progressbar"
+            aria-valuenow={percentage}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            className={`w-full bg-gray-100 rounded-full overflow-hidden ${h}`}
+        >
             <div
                 className={`${h} ${bg} rounded-full transition-all duration-500 ease-out`}
                 style={{ width: `${percentage}%` }}
@@ -201,6 +210,6 @@ export function Progress({
 // ============= SKELETON =============
 export function Skeleton({ className }: { className?: string }) {
     return (
-        <div className={`animate-pulse bg-gray-200 rounded-md ${className}`} />
+        <div className={cn('animate-pulse bg-gray-200 rounded-md', className)} />
     );
 }

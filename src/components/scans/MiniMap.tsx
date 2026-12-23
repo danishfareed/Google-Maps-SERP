@@ -2,64 +2,21 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { MapContainer, TileLayer, Marker } from 'react-leaflet';
-import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import markerIcon from 'leaflet/dist/images/marker-icon.png';
-import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
-import markerShadow from 'leaflet/dist/images/marker-shadow.png';
 import { Maximize2 } from 'lucide-react';
-import { TILE_URL, TILE_MAX_ZOOM, assetUrl } from '@/lib/mapTiles';
+import { TILE_URL, TILE_MAX_ZOOM } from '@/lib/mapTiles';
+import { pinIcon } from './pinIcon';
+import type { PinState } from './reportData';
 
 interface MiniMapProps {
     lat: number;
     lng: number;
-    rank?: number | null;
-    onEnlarge: (lat: number, lng: number, rank: number | null | undefined) => void;
+    rank: number | null;
+    state: PinState;
+    onEnlarge: () => void;
 }
 
-// Generate the numbered marker icon.
-// Colours match the main map and its legend — keep the three in step.
-const createNumberedMarker = (rank: number | null | undefined, size = 24) => {
-    let bgColor = '#4b5563'; // gray — not found
-    let label = '✕';
-
-    if (rank !== null && rank !== undefined && rank >= 1) {
-        label = String(rank);
-        if (rank <= 3) {
-            bgColor = '#22c55e'; // green — top 3
-        } else if (rank <= 10) {
-            bgColor = '#f59e0b'; // amber — 4-10
-        } else {
-            bgColor = '#ef4444'; // red — 11-20
-        }
-    }
-
-    return L.divIcon({
-        className: 'custom-rank-marker',
-        html: `
-            <div style="
-                background-color: ${bgColor};
-                color: #ffffff;
-                width: ${size}px;
-                height: ${size}px;
-                border-radius: 50%;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                font-weight: 900;
-                font-size: ${size / 2}px;
-                box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
-                border: 2px solid white;
-            ">
-                ${label}
-            </div>
-        `,
-        iconSize: [size, size],
-        iconAnchor: [size / 2, size / 2], // Center anchor
-    });
-};
-
-export function MiniMap({ lat, lng, rank, onEnlarge }: MiniMapProps) {
+export function MiniMap({ lat, lng, rank, state, onEnlarge }: MiniMapProps) {
     const containerRef = useRef<HTMLDivElement>(null);
     const [inView, setInView] = useState(false);
 
@@ -92,7 +49,7 @@ export function MiniMap({ lat, lng, rank, onEnlarge }: MiniMapProps) {
     return (
         <div
             ref={containerRef}
-            className="relative w-24 h-24 rounded-lg overflow-hidden border border-gray-200 shadow-sm group bg-gray-100"
+            className="relative isolate w-24 h-24 rounded-lg overflow-hidden border border-gray-200 shadow-sm group bg-gray-100"
         >
             {inView && (
                 <MapContainer
@@ -103,39 +60,29 @@ export function MiniMap({ lat, lng, rank, onEnlarge }: MiniMapProps) {
                     scrollWheelZoom={false}
                     doubleClickZoom={false}
                     touchZoom={false}
+                    boxZoom={false}
                     keyboard={false}
                     attributionControl={false}
                     className="w-full h-full z-0"
                 >
                     <TileLayer url={TILE_URL} maxZoom={TILE_MAX_ZOOM} />
-                    <Marker position={[lat, lng]} icon={createNumberedMarker(rank, 24)} />
+                    <Marker position={[lat, lng]} icon={pinIcon(state, rank, 24)} interactive={false} keyboard={false} />
                 </MapContainer>
             )}
 
-            {/* Enlarge Overlay Button */}
-            <div
-                className="absolute inset-0 bg-black/5 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer z-[1000] backdrop-blur-[1px]"
+            <button
+                type="button"
+                aria-label="Enlarge map"
+                className="absolute inset-0 z-10 bg-black/5 flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 rounded-lg transition-opacity cursor-pointer"
                 onClick={(e) => {
                     e.stopPropagation(); // prevent row expansion
-                    onEnlarge(lat, lng, rank);
+                    onEnlarge();
                 }}
             >
-                <div className="bg-white/90 p-1.5 rounded-full shadow-lg text-gray-800 hover:text-blue-600 transition-colors">
+                <span className="bg-white/90 p-1.5 rounded-full shadow-lg text-gray-800">
                     <Maximize2 size={16} />
-                </div>
-            </div>
+                </span>
+            </button>
         </div>
     );
-}
-
-// Leaflet's default marker images ship with the package — bundle them instead
-// of pulling from a CDN, so the app works offline and needs no CDN origin in
-// the Electron CSP.
-if (typeof window !== 'undefined') {
-    delete (L.Icon.Default.prototype as any)._getIconUrl;
-    L.Icon.Default.mergeOptions({
-        iconRetinaUrl: assetUrl(markerIcon2x),
-        iconUrl: assetUrl(markerIcon),
-        shadowUrl: assetUrl(markerShadow),
-    });
 }

@@ -1,396 +1,236 @@
 'use client';
 
-import { useState, useMemo } from 'react';
-import { Badge } from '@/components/ui';
+import { Fragment, useMemo, useState } from 'react';
+import { Badge, Button, Input, Select } from '@/components/ui';
 import {
-    ArrowUpDown, ArrowUp, ArrowDown, Search, Filter,
-    Star, ExternalLink, Phone, Globe, MapPin, Copy,
-    CheckCircle2, ChevronDown, ChevronUp, Crown, Medal,
-    Award, Eye, Hash
+    ArrowUpDown, ArrowUp, ArrowDown, Search,
+    Star, Phone, Globe, MapPin, ChevronDown, ChevronUp, Map as MapIcon
 } from 'lucide-react';
+import { cidToMapsUrl, generateReviewLink } from '@/lib/analysis';
+import type { MarketBusiness } from '@/lib/marketAnalysis';
+import { CopyButton } from './CopyButton';
 
-interface RankedBusiness {
-    name: string;
-    rank: number;
-    url?: string;
-    address?: string;
-    rating?: number;
-    reviews?: number;
-    category?: string;
-    allCategories?: string[];
-    phone?: string;
-    website?: string;
-    cid?: string;
-    placeId?: string;
-    profileCompleteness?: number;
-    isSAB?: boolean;
-    photosCount?: number;
+type SortField = 'label' | 'coverage' | 'top3Points' | 'avgRank' | 'visibility' | 'rating' | 'reviews' | 'profileCompleteness';
+type ListingFilter = 'all' | 'top3' | 'top10' | 'rating' | 'website' | 'noWebsite' | 'phone';
+
+const COLUMNS: Array<{ field: SortField; title: string; hint?: string; align?: string }> = [
+    { field: 'label', title: 'Business', align: 'text-left' },
+    { field: 'coverage', title: 'Found At', hint: 'Share of the captured pins where the business is listed' },
+    { field: 'top3Points', title: 'Top 3', hint: 'Pins where the business is in the top 3' },
+    { field: 'avgRank', title: 'Avg Rank', hint: 'Average position where the business is listed, with its best and worst' },
+    { field: 'visibility', title: 'Visibility', hint: 'Click-weighted visibility: 100 is first place at every pin' },
+    { field: 'rating', title: 'Rating' },
+    { field: 'reviews', title: 'Reviews' },
+    { field: 'profileCompleteness', title: 'Profile', hint: 'Profile score' },
+];
+
+/** A low position is good and names read from A; everything else starts with the largest value. */
+const ASCENDING_FIRST: SortField[] = ['label', 'avgRank'];
+
+const FILTERS: Record<ListingFilter, (b: MarketBusiness) => boolean> = {
+    all: () => true,
+    top3: b => b.top3Points > 0,
+    top10: b => b.top10Points > 0,
+    rating: b => b.rating !== undefined,
+    website: b => Boolean(b.website),
+    noWebsite: b => !b.website,
+    phone: b => Boolean(b.phone),
+};
+
+export function sortBusinesses(businesses: MarketBusiness[], field: SortField, ascending: boolean): MarketBusiness[] {
+    const direction = ascending ? 1 : -1;
+    return [...businesses].sort((a, b) => {
+        const [x, y] = [a[field], b[field]];
+        // Unknown values go last whichever way the column is sorted
+        if (x === undefined || y === undefined) return x === y ? 0 : x === undefined ? 1 : -1;
+        const order = typeof x === 'string' ? x.localeCompare(y as string) : x - (y as number);
+        return order !== 0 ? order * direction : b.coverage - a.coverage || a.avgRank - b.avgRank;
+    });
 }
-
-interface ListingEntry {
-    name: string;
-    appearances: number;
-    avgRank: number;
-    bestRank: number;
-    worstRank: number;
-    top3: number;
-    top10: number;
-    below10: number;
-    rating?: number;
-    reviews?: number;
-    category?: string;
-    allCategories?: string[];
-    phone?: string;
-    website?: string;
-    address?: string;
-    cid?: string;
-    placeId?: string;
-    profileCompleteness?: number;
-    isSAB?: boolean;
-    photosCount?: number;
-    url?: string;
-    dominance: number; // percentage of grid points where this business appears
-    top3Rate: number;  // percentage of appearances that are top 3
-}
-
-type SortField = 'appearances' | 'avgRank' | 'top3' | 'top10' | 'rating' | 'reviews' | 'name' | 'dominance' | 'top3Rate' | 'profileCompleteness';
-type SortDir = 'asc' | 'desc';
-type RankFilter = 'all' | 'top3' | 'top10' | 'top20' | 'hasRating' | 'hasWebsite' | 'hasPhone';
 
 interface AllListingsTableProps {
-    results: Array<{ topResults: string; lat: number; lng: number }>;
-    totalPoints: number;
-    targetBusinessName?: string;
+    businesses: MarketBusiness[];
+    capturedPoints: number;
+    onShowOnMap: (business: MarketBusiness) => void;
 }
 
-function parseTopResults(jsonStr: string): RankedBusiness[] {
-    try {
-        return JSON.parse(jsonStr);
-    } catch {
-        return [];
-    }
-}
+const rankStyle = (rank: number) =>
+    rank <= 3 ? 'bg-green-100 text-green-800' : rank <= 10 ? 'bg-amber-100 text-amber-900' : 'bg-gray-100 text-gray-700';
 
-export function AllListingsTable({ results, totalPoints, targetBusinessName }: AllListingsTableProps) {
-    const [sortField, setSortField] = useState<SortField>('appearances');
-    const [sortDir, setSortDir] = useState<SortDir>('desc');
+const Unknown = () => <span className="text-gray-500" title="Not shown by Google in this run">-</span>;
+
+export function AllListingsTable({ businesses, capturedPoints, onShowOnMap }: AllListingsTableProps) {
+    const [sortField, setSortField] = useState<SortField>('coverage');
+    const [ascending, setAscending] = useState(false);
     const [searchQuery, setSearchQuery] = useState('');
-    const [rankFilter, setRankFilter] = useState<RankFilter>('all');
-    const [expandedRow, setExpandedRow] = useState<string | null>(null);
-    const [copiedId, setCopiedId] = useState<string | null>(null);
-    const [showOnlyTarget, setShowOnlyTarget] = useState(false);
+    const [filter, setFilter] = useState<ListingFilter>('all');
+    const [onlyTarget, setOnlyTarget] = useState(false);
+    const [expanded, setExpanded] = useState<string | null>(null);
 
-    // Build the full listings data from all grid results
-    const allListings = useMemo(() => {
-        const map = new Map<string, ListingEntry>();
+    const rows = useMemo(() => {
+        const query = searchQuery.trim().toLowerCase();
+        const matching = businesses.filter(b =>
+            FILTERS[filter](b)
+            && (!onlyTarget || b.isTarget)
+            && (!query || [b.label, b.address, ...b.categories].some(text => text?.toLowerCase().includes(query)))
+        );
+        return sortBusinesses(matching, sortField, ascending);
+    }, [businesses, filter, onlyTarget, searchQuery, sortField, ascending]);
 
-        results.forEach(r => {
-            const businesses = parseTopResults(r.topResults);
-            businesses.forEach(biz => {
-                const key = biz.name.toLowerCase();
-                if (!map.has(key)) {
-                    map.set(key, {
-                        name: biz.name,
-                        appearances: 0,
-                        avgRank: 0,
-                        bestRank: Infinity,
-                        worstRank: 0,
-                        top3: 0,
-                        top10: 0,
-                        below10: 0,
-                        rating: biz.rating,
-                        reviews: biz.reviews,
-                        category: biz.category,
-                        allCategories: biz.allCategories,
-                        phone: biz.phone,
-                        website: biz.website,
-                        address: biz.address,
-                        cid: biz.cid,
-                        placeId: biz.placeId,
-                        profileCompleteness: biz.profileCompleteness,
-                        isSAB: biz.isSAB,
-                        photosCount: biz.photosCount,
-                        url: biz.url,
-                        dominance: 0,
-                        top3Rate: 0,
-                    });
-                }
+    const hasTarget = businesses.some(b => b.isTarget);
 
-                const entry = map.get(key)!;
-                entry.appearances++;
-                entry.avgRank = ((entry.avgRank * (entry.appearances - 1)) + biz.rank) / entry.appearances;
-                entry.bestRank = Math.min(entry.bestRank, biz.rank);
-                entry.worstRank = Math.max(entry.worstRank, biz.rank);
-                if (biz.rank <= 3) entry.top3++;
-                else if (biz.rank <= 10) entry.top10++;
-                else entry.below10++;
-
-                // Update with latest data
-                if (biz.rating !== undefined) entry.rating = biz.rating;
-                if (biz.reviews !== undefined) entry.reviews = biz.reviews;
-                if (biz.phone) entry.phone = biz.phone;
-                if (biz.website) entry.website = biz.website;
-                if (biz.address) entry.address = biz.address;
-                if (biz.cid) entry.cid = biz.cid;
-                if (biz.placeId) entry.placeId = biz.placeId;
-                if (biz.profileCompleteness) entry.profileCompleteness = biz.profileCompleteness;
-                if (biz.photosCount) entry.photosCount = Math.max(entry.photosCount || 0, biz.photosCount);
-                if (biz.allCategories && biz.allCategories.length > 0) entry.allCategories = biz.allCategories;
-                if (biz.category) entry.category = biz.category;
-            });
-        });
-
-        // Calculate derived metrics
-        return Array.from(map.values()).map(e => ({
-            ...e,
-            bestRank: e.bestRank === Infinity ? 0 : e.bestRank,
-            dominance: totalPoints > 0 ? (e.appearances / totalPoints) * 100 : 0,
-            top3Rate: e.appearances > 0 ? (e.top3 / e.appearances) * 100 : 0,
-        }));
-    }, [results, totalPoints]);
-
-    // Get unique categories for filter
-    const categories = useMemo(() => {
-        const cats = new Set<string>();
-        allListings.forEach(l => {
-            if (l.category) cats.add(l.category);
-        });
-        return Array.from(cats).sort();
-    }, [allListings]);
-
-    // Filter and sort
-    const filteredListings = useMemo(() => {
-        let filtered = allListings;
-
-        // Search
-        if (searchQuery) {
-            const q = searchQuery.toLowerCase();
-            filtered = filtered.filter(l =>
-                l.name.toLowerCase().includes(q) ||
-                l.category?.toLowerCase().includes(q) ||
-                l.address?.toLowerCase().includes(q)
-            );
-        }
-
-        // Target filter
-        if (showOnlyTarget && targetBusinessName) {
-            filtered = filtered.filter(l =>
-                l.name.toLowerCase() === targetBusinessName.toLowerCase()
-            );
-        }
-
-        // Rank filter
-        switch (rankFilter) {
-            case 'top3':
-                filtered = filtered.filter(l => l.top3 > 0);
-                break;
-            case 'top10':
-                filtered = filtered.filter(l => l.top3 > 0 || l.top10 > 0);
-                break;
-            case 'top20':
-                filtered = filtered.filter(l => l.appearances > 0);
-                break;
-            case 'hasRating':
-                filtered = filtered.filter(l => l.rating !== undefined && l.rating > 0);
-                break;
-            case 'hasWebsite':
-                filtered = filtered.filter(l => !!l.website);
-                break;
-            case 'hasPhone':
-                filtered = filtered.filter(l => !!l.phone);
-                break;
-        }
-
-        // Sort
-        filtered.sort((a, b) => {
-            let cmp = 0;
-            switch (sortField) {
-                case 'name': cmp = a.name.localeCompare(b.name); break;
-                case 'appearances': cmp = a.appearances - b.appearances; break;
-                case 'avgRank': cmp = a.avgRank - b.avgRank; break;
-                case 'top3': cmp = a.top3 - b.top3; break;
-                case 'top10': cmp = (a.top3 + a.top10) - (b.top3 + b.top10); break;
-                case 'rating': cmp = (a.rating || 0) - (b.rating || 0); break;
-                case 'reviews': cmp = (a.reviews || 0) - (b.reviews || 0); break;
-                case 'dominance': cmp = a.dominance - b.dominance; break;
-                case 'top3Rate': cmp = a.top3Rate - b.top3Rate; break;
-                case 'profileCompleteness': cmp = (a.profileCompleteness || 0) - (b.profileCompleteness || 0); break;
-            }
-            return sortDir === 'desc' ? -cmp : cmp;
-        });
-
-        return filtered;
-    }, [allListings, searchQuery, rankFilter, sortField, sortDir, showOnlyTarget, targetBusinessName]);
-
-    const handleSort = (field: SortField) => {
-        if (sortField === field) {
-            setSortDir(d => d === 'asc' ? 'desc' : 'asc');
-        } else {
-            setSortField(field);
-            // Default to desc for numeric fields, asc for name
-            setSortDir(field === 'name' ? 'asc' : 'desc');
-        }
+    const sortBy = (field: SortField) => {
+        setAscending(sortField === field ? !ascending : ASCENDING_FIRST.includes(field));
+        setSortField(field);
     };
 
-    const copyToClipboard = (text: string, id: string) => {
-        navigator.clipboard.writeText(text);
-        setCopiedId(id);
-        setTimeout(() => setCopiedId(null), 2000);
-    };
-
-    const SortIcon = ({ field }: { field: SortField }) => {
-        if (sortField !== field) return <ArrowUpDown size={12} className="text-gray-300" />;
-        return sortDir === 'asc'
-            ? <ArrowUp size={12} className="text-blue-600" />
-            : <ArrowDown size={12} className="text-blue-600" />;
-    };
-
-    const SortHeader = ({ field, children, className = '' }: { field: SortField; children: React.ReactNode; className?: string }) => (
-        <th
-            className={`pb-3 pt-3 px-3 font-black text-gray-400 uppercase tracking-widest text-[10px] cursor-pointer hover:text-gray-600 transition-colors select-none whitespace-nowrap ${className}`}
-            onClick={() => handleSort(field)}
-        >
-            <div className="flex items-center gap-1">
-                {children}
-                <SortIcon field={field} />
+    if (businesses.length === 0) {
+        return (
+            <div className="h-full flex flex-col items-center justify-center p-8 text-center bg-white">
+                <Search size={32} className="mb-3 text-gray-300" />
+                <p className="font-bold text-gray-900">No listings captured</p>
+                <p className="mt-1 text-sm text-gray-600">This run has no search results. They appear here as soon as pins are scanned.</p>
             </div>
-        </th>
-    );
-
-    // Summary stats
-    const top3Count = allListings.filter(l => l.top3 > 0).length;
-    const avgRating = allListings.filter(l => l.rating).reduce((sum, l) => sum + (l.rating || 0), 0) / (allListings.filter(l => l.rating).length || 1);
-
-    const getRankBadge = (rank: number) => {
-        if (rank <= 3) return 'bg-emerald-100 text-emerald-700 border-emerald-200';
-        if (rank <= 10) return 'bg-amber-100 text-amber-700 border-amber-200';
-        return 'bg-gray-100 text-gray-600 border-gray-200';
-    };
-
-    const getPositionIcon = (index: number) => {
-        if (index === 0) return <Crown size={14} className="text-amber-500" />;
-        if (index === 1) return <Medal size={14} className="text-gray-400" />;
-        if (index === 2) return <Award size={14} className="text-amber-600" />;
-        return <span className="text-[10px] font-bold text-gray-400 w-3.5 text-center">{index + 1}</span>;
-    };
+        );
+    }
 
     return (
         <div className="h-full flex flex-col bg-white">
-            {/* Toolbar */}
-            <div className="p-4 border-b border-gray-100 space-y-3">
-                {/* Stats Bar */}
-                <div className="flex items-center gap-4 text-xs">
-                    <div className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 rounded-lg">
-                        <Hash size={12} className="text-blue-500" />
-                        <span className="font-bold text-blue-700">{allListings.length}</span>
-                        <span className="text-blue-500">total listings</span>
-                    </div>
-                    <div className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 rounded-lg">
-                        <Crown size={12} className="text-emerald-500" />
-                        <span className="font-bold text-emerald-700">{top3Count}</span>
-                        <span className="text-emerald-500">in top 3</span>
-                    </div>
-                    <div className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 rounded-lg">
-                        <Star size={12} className="text-amber-500" />
-                        <span className="font-bold text-amber-700">{avgRating.toFixed(1)}</span>
-                        <span className="text-amber-500">avg rating</span>
-                    </div>
-                    <div className="flex items-center gap-1.5 px-3 py-1.5 bg-gray-50 rounded-lg">
-                        <Eye size={12} className="text-gray-500" />
-                        <span className="font-bold text-gray-700">{filteredListings.length}</span>
-                        <span className="text-gray-500">showing</span>
-                    </div>
+            <div className="p-3 border-b border-gray-200 flex flex-wrap items-center gap-2">
+                <div className="w-full sm:w-64">
+                    <Input
+                        className="h-9 text-xs"
+                        icon={<Search size={14} />}
+                        placeholder="Name, category or address"
+                        aria-label="Search listings"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                    />
                 </div>
-
-                {/* Search & Filters */}
-                <div className="flex items-center gap-3">
-                    <div className="relative flex-1 max-w-xs">
-                        <Search size={14} className="absolute left-3 top-2.5 text-gray-400" />
-                        <input
-                            type="text"
-                            placeholder="Search by name, category, or address..."
-                            className="w-full pl-9 pr-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-lg outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                            value={searchQuery}
-                            onChange={(e) => setSearchQuery(e.target.value)}
-                        />
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                        <Filter size={12} className="text-gray-400" />
-                        <select
-                            className="text-xs font-medium bg-gray-50 border border-gray-200 rounded-lg py-2 px-3 outline-none focus:ring-2 focus:ring-blue-500"
-                            value={rankFilter}
-                            onChange={(e) => setRankFilter(e.target.value as RankFilter)}
-                        >
-                            <option value="all">All Listings</option>
-                            <option value="top3">Appeared in Top 3</option>
-                            <option value="top10">Appeared in Top 10</option>
-                            <option value="top20">Appeared in Top 20</option>
-                            <option value="hasRating">Has Rating</option>
-                            <option value="hasWebsite">Has Website</option>
-                            <option value="hasPhone">Has Phone</option>
-                        </select>
-                    </div>
-                    {targetBusinessName && (
-                        <button
-                            onClick={() => setShowOnlyTarget(!showOnlyTarget)}
-                            className={`px-3 py-2 text-xs font-bold rounded-lg border transition-all ${showOnlyTarget
-                                ? 'bg-blue-600 text-white border-blue-600'
-                                : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
-                                }`}
-                        >
-                            Show Target Only
-                        </button>
-                    )}
+                <div className="w-44">
+                    <Select className="h-9 py-1.5 text-xs" aria-label="Filter listings" value={filter} onChange={(e) => setFilter(e.target.value as ListingFilter)}>
+                        <option value="all">All listings</option>
+                        <option value="top3">In the top 3 somewhere</option>
+                        <option value="top10">In the top 10 somewhere</option>
+                        <option value="rating">With a rating</option>
+                        <option value="website">With a website</option>
+                        <option value="noWebsite">Without a website</option>
+                        <option value="phone">With a phone number</option>
+                    </Select>
                 </div>
+                {hasTarget && (
+                    <Button variant={onlyTarget ? 'default' : 'outline'} size="sm" aria-pressed={onlyTarget} onClick={() => setOnlyTarget(!onlyTarget)}>
+                        Your business only
+                    </Button>
+                )}
+                <p role="status" className="ml-auto text-xs text-gray-600">
+                    {rows.length === businesses.length ? `${businesses.length} listings` : `${rows.length} of ${businesses.length} listings`} at {capturedPoints} pins
+                </p>
             </div>
 
-            {/* Table */}
-            <div className="flex-1 overflow-auto">
-                <table className="w-full text-left text-xs">
-                    <thead className="sticky top-0 bg-white border-b border-gray-200 z-10">
+            <div className="flex-1 min-h-0 overflow-auto custom-scrollbar">
+                <table className="w-full min-w-[860px] text-xs">
+                    <thead className="sticky top-0 bg-white shadow-[0_1px_0_#e5e7eb] z-10">
                         <tr>
-                            <th className="pb-3 pt-3 px-3 w-8"></th>
-                            <SortHeader field="name">Business</SortHeader>
-                            <SortHeader field="appearances" className="text-center">Grid Points</SortHeader>
-                            <SortHeader field="dominance" className="text-center">Visibility</SortHeader>
-                            <SortHeader field="top3" className="text-center">Top 3</SortHeader>
-                            <SortHeader field="top3Rate" className="text-center">Top 3 Rate</SortHeader>
-                            <SortHeader field="avgRank" className="text-center">Avg Rank</SortHeader>
-                            <SortHeader field="rating" className="text-center">Rating</SortHeader>
-                            <SortHeader field="reviews" className="text-center">Reviews</SortHeader>
-                            <SortHeader field="profileCompleteness" className="text-center">Profile</SortHeader>
-                            <th className="pb-3 pt-3 px-3 font-black text-gray-400 uppercase tracking-widest text-[10px]">Actions</th>
+                            {COLUMNS.map(({ field, title, hint, align = 'text-center' }) => {
+                                const sorted = sortField === field;
+                                const Icon = !sorted ? ArrowUpDown : ascending ? ArrowUp : ArrowDown;
+                                return (
+                                    <th key={field} scope="col" aria-sort={sorted ? (ascending ? 'ascending' : 'descending') : 'none'} className={`px-2 py-1.5 ${align}`}>
+                                        <button
+                                            type="button"
+                                            title={hint}
+                                            onClick={() => sortBy(field)}
+                                            className={`inline-flex items-center gap-1 rounded px-1 py-1.5 font-bold whitespace-nowrap hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${sorted ? 'text-gray-900' : 'text-gray-600'}`}
+                                        >
+                                            {title}
+                                            <Icon size={12} className={sorted ? 'text-blue-600' : 'text-gray-400'} />
+                                        </button>
+                                    </th>
+                                );
+                            })}
+                            <th scope="col" className="px-3 py-1.5 text-left font-bold text-gray-600">Actions</th>
                         </tr>
                     </thead>
-                    <tbody className="divide-y divide-gray-50">
-                        {filteredListings.map((listing, index) => {
-                            const isTarget = targetBusinessName && listing.name.toLowerCase() === targetBusinessName.toLowerCase();
-                            const isExpanded = expandedRow === listing.name;
-
+                    <tbody className="divide-y divide-gray-100">
+                        {rows.map(biz => {
+                            const open = expanded === biz.key;
                             return (
-                                <ListingRow
-                                    key={listing.name}
-                                    listing={listing}
-                                    index={index}
-                                    totalPoints={totalPoints}
-                                    isTarget={!!isTarget}
-                                    isExpanded={isExpanded}
-                                    onToggle={() => setExpandedRow(isExpanded ? null : listing.name)}
-                                    onCopy={copyToClipboard}
-                                    copiedId={copiedId}
-                                    getRankBadge={getRankBadge}
-                                    getPositionIcon={getPositionIcon}
-                                />
+                                <Fragment key={biz.key}>
+                                    <tr className={biz.isTarget ? 'bg-blue-50' : open ? 'bg-gray-50' : 'hover:bg-gray-50'}>
+                                        <td className="px-2 py-2.5 max-w-[280px]">
+                                            <button
+                                                type="button"
+                                                aria-expanded={open}
+                                                onClick={() => setExpanded(open ? null : biz.key)}
+                                                className="flex w-full items-start gap-2 rounded px-1 text-left hover:text-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                                            >
+                                                {open ? <ChevronUp size={14} className="mt-0.5 shrink-0 text-gray-500" /> : <ChevronDown size={14} className="mt-0.5 shrink-0 text-gray-500" />}
+                                                <span className="min-w-0">
+                                                    <span className="font-bold text-gray-900 break-words">{biz.label}</span>
+                                                    {biz.isTarget && <Badge variant="blue" className="ml-1.5 text-[10px] py-0">Your business</Badge>}
+                                                    <span className="block text-gray-600">
+                                                        {biz.category}{biz.isSAB && `${biz.category ? ', ' : ''}service area`}
+                                                    </span>
+                                                </span>
+                                            </button>
+                                        </td>
+                                        <td className="px-2 py-2.5 text-center">
+                                            <span className="font-bold text-gray-900">{Math.round(biz.coverage)}%</span>
+                                            <span className="block text-gray-600">{biz.appearances} of {capturedPoints}</span>
+                                        </td>
+                                        <td className="px-2 py-2.5 text-center">
+                                            {biz.top3Points > 0
+                                                ? <><span className="font-bold text-green-800">{biz.top3Points}</span><span className="block text-gray-600">{Math.round(biz.solv)}%</span></>
+                                                : <span className="text-gray-500">0</span>}
+                                        </td>
+                                        <td className="px-2 py-2.5 text-center">
+                                            <span className={`inline-block rounded px-2 py-0.5 font-bold ${rankStyle(biz.avgRank)}`}>#{biz.avgRank.toFixed(1)}</span>
+                                            <span className="block text-gray-600">{biz.bestRank === biz.worstRank ? 'same everywhere' : `${biz.bestRank} to ${biz.worstRank}`}</span>
+                                        </td>
+                                        <td className="px-2 py-2.5 text-center font-bold text-gray-900">{biz.visibility < 0.05 ? '0' : biz.visibility.toFixed(1)}</td>
+                                        <td className="px-2 py-2.5 text-center">
+                                            {biz.rating !== undefined
+                                                ? <span className="inline-flex items-center gap-1 font-bold text-gray-900"><Star size={12} className="text-amber-500 fill-amber-500" />{biz.rating.toFixed(1)}</span>
+                                                : <Unknown />}
+                                        </td>
+                                        <td className="px-2 py-2.5 text-center text-gray-800">{biz.reviews !== undefined ? biz.reviews.toLocaleString() : <Unknown />}</td>
+                                        <td className="px-2 py-2.5 text-center text-gray-800">{biz.profileCompleteness !== undefined ? `${biz.profileCompleteness}%` : <Unknown />}</td>
+                                        <td className="px-3 py-2">
+                                            <div className="flex items-center gap-1">
+                                                <Button variant="ghost" size="icon" className="h-8 w-8 text-blue-600" onClick={() => onShowOnMap(biz)} aria-label={`Show the ranks of ${biz.label} on the map`} title="Show ranks on the map">
+                                                    <MapIcon size={14} />
+                                                </Button>
+                                                {biz.website && (
+                                                    <Button asChild variant="ghost" size="icon" className="h-8 w-8">
+                                                        <a href={biz.website} target="_blank" rel="noopener noreferrer" aria-label={`Website of ${biz.label}`} title="Website"><Globe size={14} /></a>
+                                                    </Button>
+                                                )}
+                                                {(biz.cid || biz.url) && (
+                                                    <Button asChild variant="ghost" size="icon" className="h-8 w-8">
+                                                        <a href={biz.cid ? cidToMapsUrl(biz.cid) : biz.url} target="_blank" rel="noopener noreferrer" aria-label={`${biz.label} on Google Maps`} title="Google Maps"><MapPin size={14} /></a>
+                                                    </Button>
+                                                )}
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    {open && (
+                                        <tr>
+                                            <td colSpan={COLUMNS.length + 1} className="bg-gray-50 px-6 py-4">
+                                                <ListingDetails biz={biz} />
+                                            </td>
+                                        </tr>
+                                    )}
+                                </Fragment>
                             );
                         })}
                     </tbody>
                 </table>
 
-                {filteredListings.length === 0 && (
-                    <div className="flex flex-col items-center justify-center py-16 text-gray-400">
-                        <Search size={32} className="mb-3 opacity-50" />
-                        <p className="font-medium">No listings match your filters</p>
-                        <p className="text-xs mt-1">Try adjusting your search or filter criteria</p>
+                {rows.length === 0 && (
+                    <div className="flex flex-col items-center justify-center py-16 text-center">
+                        <p className="font-bold text-gray-900">No listings match your filters</p>
+                        <Button variant="link" size="sm" onClick={() => { setSearchQuery(''); setFilter('all'); setOnlyTarget(false); }}>Clear filters</Button>
                     </div>
                 )}
             </div>
@@ -398,323 +238,62 @@ export function AllListingsTable({ results, totalPoints, targetBusinessName }: A
     );
 }
 
-interface ListingRowProps {
-    listing: ListingEntry;
-    index: number;
-    totalPoints: number;
-    isTarget: boolean;
-    isExpanded: boolean;
-    onToggle: () => void;
-    onCopy: (text: string, id: string) => void;
-    copiedId: string | null;
-    getRankBadge: (rank: number) => string;
-    getPositionIcon: (index: number) => React.ReactNode;
-}
-
-function ListingRow({ listing, index, totalPoints, isTarget, isExpanded, onToggle, onCopy, copiedId, getRankBadge, getPositionIcon }: ListingRowProps) {
+function ListingDetails({ biz }: { biz: MarketBusiness }) {
+    const distribution = [
+        { label: 'Top 3', count: biz.top3Points, color: 'bg-green-600' },
+        { label: '4 to 10', count: biz.top10Points - biz.top3Points, color: 'bg-amber-500' },
+        { label: '11 or lower', count: biz.appearances - biz.top10Points, color: 'bg-red-600' },
+    ];
+    const heading = 'mb-2 font-bold text-gray-600';
     return (
-        <>
-            <tr
-                className={`hover:bg-gray-50/80 transition-colors cursor-pointer group ${isTarget ? 'bg-blue-50/40' : ''} ${isExpanded ? 'bg-gray-50' : ''}`}
-                onClick={onToggle}
-            >
-                {/* Position */}
-                <td className="py-3 px-3 text-center">
-                    {getPositionIcon(index)}
-                </td>
-
-                {/* Business Name */}
-                <td className="py-3 px-3">
-                    <div className="flex items-center gap-2 min-w-0">
-                        <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
-                                <span className="font-bold text-gray-900 truncate group-hover:text-blue-600 transition-colors">
-                                    {listing.name}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-6 max-w-5xl">
+            <div>
+                <h4 className={heading}>Positions</h4>
+                <dl className="space-y-1.5">
+                    {distribution.map(({ label, count, color }) => (
+                        <div key={label} className="flex items-center gap-2">
+                            <dt className="w-20 text-gray-700">{label}</dt>
+                            <dd className="flex items-center gap-2">
+                                <span className="w-16 h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                                    <span className={`block h-full ${color}`} style={{ width: `${(count / biz.appearances) * 100}%` }} />
                                 </span>
-                                {isTarget && (
-                                    <Badge variant="blue" className="text-[9px] shrink-0">YOUR BUSINESS</Badge>
-                                )}
-                            </div>
-                            <div className="flex items-center gap-2 mt-0.5">
-                                {listing.category && (
-                                    <span className="text-[10px] text-gray-400 truncate">{listing.category}</span>
-                                )}
-                                {listing.isSAB && (
-                                    <span className="text-[9px] text-amber-500 font-medium">SAB</span>
-                                )}
-                            </div>
+                                <span className="font-bold text-gray-900">{count}</span>
+                            </dd>
                         </div>
-                        {isExpanded ? <ChevronUp size={14} className="text-gray-400 shrink-0" /> : <ChevronDown size={14} className="text-gray-300 shrink-0" />}
-                    </div>
-                </td>
-
-                {/* Appearances */}
-                <td className="py-3 px-3 text-center">
-                    <span className="font-bold text-gray-800">{listing.appearances}</span>
-                    <span className="text-gray-400 text-[10px]"> / {totalPoints}</span>
-                </td>
-
-                {/* Visibility (Dominance) */}
-                <td className="py-3 px-3 text-center">
-                    <div className="flex flex-col items-center gap-1">
-                        <span className={`font-black text-xs ${listing.dominance >= 50 ? 'text-red-600' : listing.dominance >= 25 ? 'text-amber-600' : 'text-gray-700'}`}>
-                            {listing.dominance.toFixed(1)}%
-                        </span>
-                        <div className="w-16 h-1.5 bg-gray-100 rounded-full overflow-hidden">
-                            <div
-                                className={`h-full rounded-full transition-all ${listing.dominance >= 50 ? 'bg-red-500' : listing.dominance >= 25 ? 'bg-amber-500' : 'bg-blue-500'}`}
-                                style={{ width: `${Math.min(listing.dominance, 100)}%` }}
-                            />
-                        </div>
-                    </div>
-                </td>
-
-                {/* Top 3 Count */}
-                <td className="py-3 px-3 text-center">
-                    {listing.top3 > 0 ? (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-black text-[11px]">
-                            <Crown size={10} />
-                            {listing.top3}
-                        </span>
-                    ) : (
-                        <span className="text-gray-300">-</span>
-                    )}
-                </td>
-
-                {/* Top 3 Rate */}
-                <td className="py-3 px-3 text-center">
-                    {listing.top3 > 0 ? (
-                        <span className={`font-bold text-[11px] ${listing.top3Rate >= 75 ? 'text-emerald-600' : listing.top3Rate >= 50 ? 'text-blue-600' : 'text-gray-600'}`}>
-                            {listing.top3Rate.toFixed(0)}%
-                        </span>
-                    ) : (
-                        <span className="text-gray-300">-</span>
-                    )}
-                </td>
-
-                {/* Avg Rank */}
-                <td className="py-3 px-3 text-center">
-                    <span className={`inline-block px-2 py-0.5 rounded-md border text-[11px] font-black ${getRankBadge(Math.round(listing.avgRank))}`}>
-                        #{listing.avgRank.toFixed(1)}
-                    </span>
-                    <div className="text-[9px] text-gray-400 mt-0.5">
-                        {listing.bestRank}-{listing.worstRank}
-                    </div>
-                </td>
-
-                {/* Rating */}
-                <td className="py-3 px-3 text-center">
-                    {listing.rating ? (
-                        <div className="flex items-center justify-center gap-1">
-                            <Star size={12} className="text-amber-400 fill-amber-400" />
-                            <span className="font-bold text-gray-800">{listing.rating.toFixed(1)}</span>
-                        </div>
-                    ) : (
-                        <span className="text-gray-300">-</span>
-                    )}
-                </td>
-
-                {/* Reviews */}
-                <td className="py-3 px-3 text-center">
-                    {listing.reviews !== undefined ? (
-                        <span className="font-medium text-gray-700">{listing.reviews.toLocaleString()}</span>
-                    ) : (
-                        <span className="text-gray-300">-</span>
-                    )}
-                </td>
-
-                {/* Profile Completeness */}
-                <td className="py-3 px-3 text-center">
-                    {listing.profileCompleteness !== undefined ? (
-                        <div className="flex flex-col items-center gap-1">
-                            <span className={`text-[11px] font-bold ${listing.profileCompleteness >= 70 ? 'text-emerald-600' : listing.profileCompleteness >= 40 ? 'text-amber-600' : 'text-red-600'}`}>
-                                {listing.profileCompleteness}%
-                            </span>
-                            <div className="w-12 h-1 bg-gray-100 rounded-full overflow-hidden">
-                                <div
-                                    className={`h-full rounded-full ${listing.profileCompleteness >= 70 ? 'bg-emerald-500' : listing.profileCompleteness >= 40 ? 'bg-amber-500' : 'bg-red-500'}`}
-                                    style={{ width: `${listing.profileCompleteness}%` }}
-                                />
-                            </div>
-                        </div>
-                    ) : (
-                        <span className="text-gray-300">-</span>
-                    )}
-                </td>
-
-                {/* Actions */}
-                <td className="py-3 px-3">
-                    <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                        {listing.website && (
-                            <a
-                                href={listing.website}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={e => e.stopPropagation()}
-                                className="p-1.5 hover:bg-blue-50 rounded-md transition-colors"
-                                title="Visit website"
-                            >
-                                <Globe size={14} className="text-blue-500" />
+                    ))}
+                </dl>
+            </div>
+            <div className="min-w-0">
+                <h4 className={heading}>Contact</h4>
+                <div className="space-y-1.5 text-gray-800">
+                    {biz.address && <p className="flex gap-2"><MapPin size={12} className="mt-0.5 shrink-0 text-gray-500" />{biz.address}</p>}
+                    {biz.phone && <p className="flex gap-2"><Phone size={12} className="mt-0.5 shrink-0 text-gray-500" />{biz.phone}</p>}
+                    {biz.website && (
+                        <p className="flex gap-2">
+                            <Globe size={12} className="mt-0.5 shrink-0 text-gray-500" />
+                            <a href={biz.website} target="_blank" rel="noopener noreferrer" className="truncate text-blue-700 hover:underline">
+                                {biz.website.replace(/^https?:\/\/(www\.)?/, '').replace(/[/?].*$/, '')}
                             </a>
-                        )}
-                        {listing.cid && (
-                            <a
-                                href={`https://maps.google.com/?cid=${listing.cid}`}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={e => e.stopPropagation()}
-                                className="p-1.5 hover:bg-blue-50 rounded-md transition-colors"
-                                title="Open in Google Maps"
-                            >
-                                <MapPin size={14} className="text-red-500" />
-                            </a>
-                        )}
-                    </div>
-                </td>
-            </tr>
-
-            {/* Expanded Detail Row */}
-            {isExpanded && (
-                <tr>
-                    <td colSpan={11} className="p-0">
-                        <div className="px-6 py-4 bg-gray-50/80 border-t border-gray-100">
-                            <div className="grid grid-cols-2 md:grid-cols-4 gap-6 text-sm">
-                                {/* Rank Distribution */}
-                                <div>
-                                    <h4 className="text-[10px] text-gray-400 uppercase font-black tracking-wider mb-2">Rank Distribution</h4>
-                                    <div className="space-y-1.5">
-                                        <div className="flex items-center justify-between">
-                                            <span className="text-xs text-gray-600">Top 3</span>
-                                            <div className="flex items-center gap-2">
-                                                <div className="w-20 h-1.5 bg-gray-200 rounded-full overflow-hidden">
-                                                    <div className="h-full bg-emerald-500 rounded-full" style={{ width: `${listing.appearances > 0 ? (listing.top3 / listing.appearances) * 100 : 0}%` }} />
-                                                </div>
-                                                <span className="text-xs font-bold text-emerald-600 w-6 text-right">{listing.top3}</span>
-                                            </div>
-                                        </div>
-                                        <div className="flex items-center justify-between">
-                                            <span className="text-xs text-gray-600">4-10</span>
-                                            <div className="flex items-center gap-2">
-                                                <div className="w-20 h-1.5 bg-gray-200 rounded-full overflow-hidden">
-                                                    <div className="h-full bg-amber-500 rounded-full" style={{ width: `${listing.appearances > 0 ? (listing.top10 / listing.appearances) * 100 : 0}%` }} />
-                                                </div>
-                                                <span className="text-xs font-bold text-amber-600 w-6 text-right">{listing.top10}</span>
-                                            </div>
-                                        </div>
-                                        <div className="flex items-center justify-between">
-                                            <span className="text-xs text-gray-600">11+</span>
-                                            <div className="flex items-center gap-2">
-                                                <div className="w-20 h-1.5 bg-gray-200 rounded-full overflow-hidden">
-                                                    <div className="h-full bg-gray-400 rounded-full" style={{ width: `${listing.appearances > 0 ? (listing.below10 / listing.appearances) * 100 : 0}%` }} />
-                                                </div>
-                                                <span className="text-xs font-bold text-gray-500 w-6 text-right">{listing.below10}</span>
-                                            </div>
-                                        </div>
-                                    </div>
-                                    <div className="mt-2 text-[10px] text-gray-400">
-                                        Best: #{listing.bestRank} | Worst: #{listing.worstRank}
-                                    </div>
-                                </div>
-
-                                {/* Contact Info */}
-                                <div>
-                                    <h4 className="text-[10px] text-gray-400 uppercase font-black tracking-wider mb-2">Contact</h4>
-                                    <div className="space-y-2">
-                                        {listing.address && (
-                                            <div className="flex items-start gap-2">
-                                                <MapPin size={12} className="text-gray-400 mt-0.5 shrink-0" />
-                                                <span className="text-xs text-gray-700">{listing.address}</span>
-                                            </div>
-                                        )}
-                                        {listing.phone && (
-                                            <div className="flex items-center gap-2">
-                                                <Phone size={12} className="text-gray-400 shrink-0" />
-                                                <span className="text-xs text-gray-700">{listing.phone}</span>
-                                            </div>
-                                        )}
-                                        {listing.website && (
-                                            <div className="flex items-center gap-2">
-                                                <Globe size={12} className="text-gray-400 shrink-0" />
-                                                <a href={listing.website} target="_blank" rel="noopener noreferrer" className="text-xs text-blue-600 hover:underline truncate">{listing.website.replace(/^https?:\/\//, '').replace(/\/$/, '')}</a>
-                                            </div>
-                                        )}
-                                        {!listing.address && !listing.phone && !listing.website && (
-                                            <span className="text-xs text-gray-400 italic">No contact info available</span>
-                                        )}
-                                    </div>
-                                </div>
-
-                                {/* Categories */}
-                                <div>
-                                    <h4 className="text-[10px] text-gray-400 uppercase font-black tracking-wider mb-2">Categories</h4>
-                                    {listing.allCategories && listing.allCategories.length > 0 ? (
-                                        <div className="flex flex-wrap gap-1.5">
-                                            {listing.allCategories.map((cat, i) => (
-                                                <Badge key={i} className="bg-indigo-50 text-indigo-700 text-[10px]">{cat}</Badge>
-                                            ))}
-                                        </div>
-                                    ) : listing.category ? (
-                                        <Badge className="bg-indigo-50 text-indigo-700 text-[10px]">{listing.category}</Badge>
-                                    ) : (
-                                        <span className="text-xs text-gray-400 italic">Unknown</span>
-                                    )}
-                                </div>
-
-                                {/* IDs & Tools */}
-                                <div>
-                                    <h4 className="text-[10px] text-gray-400 uppercase font-black tracking-wider mb-2">IDs & Tools</h4>
-                                    <div className="flex flex-wrap gap-2">
-                                        {listing.cid && (
-                                            <button
-                                                onClick={(e) => { e.stopPropagation(); onCopy(listing.cid!, `cid-${listing.name}`); }}
-                                                className="flex items-center gap-1.5 px-2 py-1 bg-white border border-gray-200 rounded-md text-[10px] font-medium hover:bg-gray-50 transition-colors"
-                                            >
-                                                {copiedId === `cid-${listing.name}` ? <CheckCircle2 size={10} className="text-green-500" /> : <Copy size={10} className="text-gray-400" />}
-                                                CID
-                                            </button>
-                                        )}
-                                        {listing.placeId && (
-                                            <>
-                                                <button
-                                                    onClick={(e) => { e.stopPropagation(); onCopy(listing.placeId!, `pid-${listing.name}`); }}
-                                                    className="flex items-center gap-1.5 px-2 py-1 bg-white border border-gray-200 rounded-md text-[10px] font-medium hover:bg-gray-50 transition-colors"
-                                                >
-                                                    {copiedId === `pid-${listing.name}` ? <CheckCircle2 size={10} className="text-green-500" /> : <Copy size={10} className="text-gray-400" />}
-                                                    Place ID
-                                                </button>
-                                                <button
-                                                    onClick={(e) => { e.stopPropagation(); onCopy(`https://search.google.com/local/writereview?placeid=${listing.placeId}`, `rev-${listing.name}`); }}
-                                                    className="flex items-center gap-1.5 px-2 py-1 bg-blue-50 border border-blue-200 rounded-md text-[10px] font-medium text-blue-700 hover:bg-blue-100 transition-colors"
-                                                >
-                                                    {copiedId === `rev-${listing.name}` ? <CheckCircle2 size={10} className="text-green-500" /> : <Copy size={10} />}
-                                                    Review Link
-                                                </button>
-                                            </>
-                                        )}
-                                        {listing.cid && (
-                                            <a
-                                                href={`https://maps.google.com/?cid=${listing.cid}`}
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                                onClick={e => e.stopPropagation()}
-                                                className="flex items-center gap-1.5 px-2 py-1 bg-white border border-gray-200 rounded-md text-[10px] font-medium hover:bg-gray-50 transition-colors"
-                                            >
-                                                <ExternalLink size={10} className="text-gray-400" />
-                                                Maps
-                                            </a>
-                                        )}
-                                        {listing.photosCount !== undefined && listing.photosCount > 0 && (
-                                            <span className="flex items-center gap-1 px-2 py-1 bg-gray-50 rounded-md text-[10px] text-gray-500">
-                                                {listing.photosCount} photos
-                                            </span>
-                                        )}
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    </td>
-                </tr>
-            )}
-        </>
+                        </p>
+                    )}
+                    {!biz.address && !biz.phone && !biz.website && <p className="text-gray-600">Nothing captured</p>}
+                </div>
+            </div>
+            <div>
+                <h4 className={heading}>Categories</h4>
+                {biz.categories.length > 0
+                    ? <div className="flex flex-wrap gap-1.5">{biz.categories.map(cat => <Badge key={cat}>{cat}</Badge>)}</div>
+                    : <p className="text-gray-600">Unknown</p>}
+            </div>
+            <div>
+                <h4 className={heading}>IDs</h4>
+                <div className="flex flex-wrap gap-2">
+                    {biz.cid && <CopyButton text={biz.cid}>CID</CopyButton>}
+                    {biz.placeId && <CopyButton text={biz.placeId}>Place ID</CopyButton>}
+                    {biz.placeId && <CopyButton text={generateReviewLink(biz.placeId)}>Review link</CopyButton>}
+                    {!biz.cid && !biz.placeId && <p className="text-gray-600">No Google ID captured</p>}
+                </div>
+            </div>
+        </div>
     );
 }

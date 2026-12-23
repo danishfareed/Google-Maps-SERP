@@ -1,0 +1,113 @@
+import { describe, expect, it } from 'vitest';
+import {
+    doubtfulMatches, gridLabel, hasTarget, latestPerLocation, noDataReason, parseListings, pinState, plannedPoints, pointTitle,
+} from '@/components/scans/reportData';
+import { matchesSearch, toListItem } from '@/components/scans/scanList';
+
+const listed = JSON.stringify([{ name: 'Joe Plumbing', rank: 1 }]);
+
+describe('what a pin stands for', () => {
+    it.each([
+        ['a rank', { rank: 4, topResults: listed, error: null }, true, 'ranked'],
+        ['listings without the target', { rank: null, topResults: listed, error: null }, true, 'not_found'],
+        ['listings in a scan without a target', { rank: null, topResults: listed, error: null }, false, 'no_target'],
+        ['a failed search', { rank: null, topResults: '[]', error: 'Timed out' }, true, 'no_data'],
+        ['a failed search without a target', { rank: null, topResults: '[]', error: 'Timed out' }, false, 'no_data'],
+        ['an old row without listings or error', { rank: null, topResults: '[]', error: null }, true, 'no_data'],
+    ] as const)('%s', (_name, point, targetSet, expected) => {
+        expect(pinState(point, targetSet)).toBe(expected);
+    });
+
+    it('is named differently for every state', () => {
+        const titles = (['ranked', 'not_found', 'no_target', 'no_data', 'pending'] as const)
+            .map(state => pointTitle({ state, rank: state === 'ranked' ? 4 : null }));
+        expect(titles).toEqual(['Rank #4', 'Not found', 'No target set', 'No data', 'Not scanned']);
+    });
+
+    it('gives the stored reason, or says that there is none', () => {
+        expect(noDataReason({ error: 'Google asked for a captcha' })).toBe('Google asked for a captcha');
+        expect(noDataReason({ error: null })).toMatch(/most likely failed/);
+    });
+});
+
+describe('stored scans', () => {
+    it('has a target when a name or an id is set', () => {
+        expect(hasTarget({ businessName: ' ', placeId: null })).toBe(false);
+        expect(hasTarget({ businessName: null, placeId: 'ChIJ123' })).toBe(true);
+    });
+
+    it('reads listings and survives damaged ones', () => {
+        expect(parseListings(listed)).toHaveLength(1);
+        expect(parseListings('{oops')).toEqual([]);
+        expect(parseListings('{"a":1}')).toEqual([]);
+        expect(parseListings('[null,{"rank":2}]')).toEqual([]);
+    });
+
+    it('keeps the latest result of a location', () => {
+        const points = [
+            { id: 'old', lat: 1, lng: 1, capturedAt: '2026-01-01T00:00:00Z' },
+            { id: 'new', lat: 1, lng: 1, capturedAt: '2026-01-02T00:00:00Z' },
+            { id: 'other', lat: 2, lng: 1, capturedAt: '2026-01-01T00:00:00Z' },
+        ];
+        expect(latestPerLocation(points).map(p => p.id)).toEqual(['new', 'other']);
+        expect(latestPerLocation([...points].reverse()).map(p => p.id).sort()).toEqual(['new', 'other']);
+    });
+
+    const grid = { centerLat: 32, centerLng: -96, radius: 5, gridSize: 3, shape: 'SQUARE' };
+
+    it('visits the stored pins, so removed pins stay removed', () => {
+        const customPoints = JSON.stringify([{ lat: 32, lng: -96 }, { lat: 32.1, lng: -96 }]);
+        expect(plannedPoints({ ...grid, customPoints })).toHaveLength(2);
+        expect(plannedPoints({ ...grid, customPoints: null })).toHaveLength(9);
+        expect(plannedPoints({ ...grid, customPoints: 'broken' })).toHaveLength(9);
+    });
+
+    it('names the grid', () => {
+        expect(['SQUARE', 'CIRCLE', 'ZIP', 'SMART', null].map(shape => gridLabel({ shape, gridSize: 7 })))
+            .toEqual(['7x7', 'Circle', 'Postal codes', 'Smart city', '7x7']);
+    });
+
+    it('is reduced to a list row with its pin count', () => {
+        const row = toListItem({
+            ...grid, id: 'a', keyword: 'plumber', status: 'COMPLETED', frequency: 'DAILY', businessName: null, placeId: null,
+            createdAt: new Date('2026-01-01T00:00:00Z'), nextRun: null, customPoints: JSON.stringify([{ lat: 1, lng: 1 }]),
+        });
+        expect(row).toMatchObject({ pinCount: 1, createdAt: '2026-01-01T00:00:00.000Z', nextRun: null });
+        expect(row).not.toHaveProperty('customPoints');
+    });
+});
+
+describe('ranks that may belong to another business', () => {
+    const points = [
+        { rank: 3, targetName: 'Cash For Junk Cars Inc' },
+        { rank: 5, targetName: 'Cash For Junk Cars Inc' },
+        { rank: 4, targetName: 'Cash For Junk Cars LLC' },
+        { rank: null, targetName: null },
+    ];
+
+    it('lists them when the scan goes by a name no listing has', () => {
+        expect(doubtfulMatches(points, { businessName: 'CASH FOR JUNK CARS NEAR ME' })).toEqual([
+            { name: 'Cash For Junk Cars Inc', pins: 2 },
+            { name: 'Cash For Junk Cars LLC', pins: 1 },
+        ]);
+    });
+
+    it('also when only some of them match', () => {
+        expect(doubtfulMatches(points, { businessName: 'Cash for Junk Cars Inc' })).toHaveLength(2);
+    });
+
+    it('stays silent for exact names, tracked ids and scans without a target', () => {
+        expect(doubtfulMatches(points.slice(0, 2), { businessName: ' cash for junk cars INC ' })).toEqual([]);
+        expect(doubtfulMatches(points, { businessName: 'Other', placeId: 'ChIJ123' })).toEqual([]);
+        expect(doubtfulMatches(points, {})).toEqual([]);
+    });
+});
+
+describe('list search', () => {
+    it('needs every word, in any field and any case', () => {
+        const texts = ['Cash for junk cars', null, 'COMPLETED'];
+        expect(matchesSearch('', texts)).toBe(true);
+        expect(matchesSearch('completed JUNK', texts)).toBe(true);
+        expect(matchesSearch('junk boats', texts)).toBe(false);
+    });
+});
