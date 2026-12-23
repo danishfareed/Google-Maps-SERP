@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/prisma';
 import { NextResponse } from 'next/server';
+import { cancelScan } from '@/lib/scanQueue';
 import { logger } from '@/lib/logger';
 
 export async function POST(
@@ -8,26 +9,27 @@ export async function POST(
 ) {
     const { id } = await params;
     try {
-        await logger.info(`Stop requested for scan ${id}`, 'API', { scanId: id });
+        // Only a scan that is waiting or running can be stopped, so a scan that
+        // completes at the same moment keeps its result
+        const stopped = await prisma.scan.updateMany({
+            where: { id, status: { in: ['RUNNING', 'PENDING'] } },
+            data: { status: 'STOPPED' },
+        });
+        if (stopped.count > 0) cancelScan(id);
 
-        // Verify scan exists before attempting update
-        const existing = await prisma.scan.findUnique({ where: { id }, select: { id: true, status: true } });
-        if (!existing) {
+        const scan = await prisma.scan.findUnique({ where: { id } });
+        if (!scan) {
             return NextResponse.json({ error: 'Scan not found' }, { status: 404 });
         }
-        if (existing.status === 'STOPPED') {
-            return NextResponse.json({ error: 'Scan is already stopped' }, { status: 409 });
+        if (stopped.count === 0) {
+            const error = scan.status === 'STOPPED' ? 'Scan is already stopped' : 'Scan is not running';
+            return NextResponse.json({ error }, { status: 409 });
         }
 
-        const scan = await prisma.scan.update({
-            where: { id },
-            data: { status: 'STOPPED' },
-            include: { results: true }
-        });
+        const results = await prisma.result.findMany({ where: { scanId: id, runId: scan.currentRunId } });
+        await logger.info(`Scan "${scan.keyword}" stopped by user after ${results.length} points`, 'API', { scanId: id });
 
-        await logger.info(`Scan ${id} manually stopped.`, 'API');
-
-        return NextResponse.json({ success: true, scan });
+        return NextResponse.json({ success: true, scan: { ...scan, results } });
     } catch (error: any) {
         await logger.error(`Scan Stop handler crashed for ${id}: ${error.message}`, 'API');
         return NextResponse.json({ error: 'Failed to stop scan', details: error.message }, { status: 500 });

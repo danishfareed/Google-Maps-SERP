@@ -1,13 +1,27 @@
 import { prisma } from '@/lib/prisma';
 import { NextResponse } from 'next/server';
+import type { Proxy } from '@prisma/client';
+import { parseProxyAddress } from '@/lib/proxy-tester';
 import { logger } from '@/lib/logger';
+
+/** Shown instead of a stored password. Sending it back leaves the password unchanged. */
+const PASSWORD_MASK = '••••••••';
+const PROXY_TYPES = ['RESIDENTIAL', 'DATACENTER'];
+/** Proxies tested by one validation request; repeating it continues with the rest of the pool. */
+const VALIDATION_BATCH = 100;
+
+function publicProxy(proxy: Proxy) {
+    return { ...proxy, password: proxy.password ? PASSWORD_MASK : null, hasPassword: !!proxy.password };
+}
+
+const badRequest = (error: string) => NextResponse.json({ error }, { status: 400 });
 
 export async function GET() {
     try {
         const proxies = await prisma.proxy.findMany({
             orderBy: { createdAt: 'desc' },
         });
-        return NextResponse.json({ proxies });
+        return NextResponse.json({ proxies: proxies.map(publicProxy) });
     } catch (error) {
         logger.error('Proxies GET error', 'PROXY', { error: String(error) });
         return NextResponse.json({ proxies: [], error: 'Failed to fetch proxies' }, { status: 500 });
@@ -15,41 +29,31 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
+    const data = await req.json().catch(() => null);
+    if (!data) return badRequest('Request body must be JSON');
+
+    const address = parseProxyAddress(data);
+    if ('error' in address) return badRequest(address.error);
+    if (data.type && !PROXY_TYPES.includes(data.type)) return badRequest(`type must be one of ${PROXY_TYPES.join(', ')}`);
+
     try {
-        const data = await req.json();
-
-        if (!data.host || !data.port) {
-            return NextResponse.json({ error: 'Host and Port are required' }, { status: 400 });
-        }
-
-        const port = parseInt(data.port);
-        if (isNaN(port)) {
-            return NextResponse.json({ error: 'Invalid port number' }, { status: 400 });
-        }
-
         // Check for duplicates
-        const existing = await prisma.proxy.findFirst({
-            where: {
-                host: data.host,
-                port: port
-            }
-        });
-
+        const existing = await prisma.proxy.findFirst({ where: { host: address.host, port: address.port } });
         if (existing) {
             return NextResponse.json({ error: 'Proxy already exists in pool' }, { status: 409 });
         }
 
         const proxy = await prisma.proxy.create({
             data: {
-                host: data.host,
-                port: port,
-                username: data.username || null,
-                password: data.password || null,
+                host: address.host,
+                port: address.port,
+                username: address.username || null,
+                password: address.password || null,
                 type: data.type || 'RESIDENTIAL',
-                enabled: data.enabled !== undefined ? data.enabled : true,
+                enabled: data.enabled !== false,
             },
         });
-        return NextResponse.json(proxy);
+        return NextResponse.json(publicProxy(proxy));
     } catch (error: any) {
         logger.error('Proxy creation failed', 'PROXY', { message: error.message, code: error.code });
         return NextResponse.json({
@@ -60,17 +64,44 @@ export async function POST(req: Request) {
 }
 
 export async function PUT(req: Request) {
+    const body = await req.json().catch(() => null);
+    if (!body?.id) return badRequest('Proxy ID required');
+
     try {
-        const { id, ...data } = await req.json();
+        const current = await prisma.proxy.findUnique({ where: { id: body.id } });
+        if (!current) return NextResponse.json({ error: 'Proxy not found' }, { status: 404 });
+
+        const changesAddress = ['host', 'port', 'username', 'password'].some(field => body[field] !== undefined);
+        const address = parseProxyAddress({
+            host: body.host ?? current.host,
+            port: body.port ?? current.port,
+            username: body.username ?? current.username,
+            password: body.password === undefined || body.password === PASSWORD_MASK ? current.password : body.password,
+        });
+        if (changesAddress && 'error' in address) return badRequest(address.error);
+        if (body.type !== undefined && !PROXY_TYPES.includes(body.type)) return badRequest(`type must be one of ${PROXY_TYPES.join(', ')}`);
+        if (body.enabled !== undefined && typeof body.enabled !== 'boolean') return badRequest('enabled must be true or false');
+
         const proxy = await prisma.proxy.update({
-            where: { id },
+            where: { id: current.id },
             data: {
-                ...data,
-                port: data.port ? parseInt(data.port) : undefined,
+                type: body.type,
+                enabled: body.enabled,
+                ...(changesAddress && !('error' in address) ? {
+                    host: address.host,
+                    port: address.port,
+                    username: address.username || null,
+                    password: address.password || null,
+                    // Earlier test results do not apply to a changed proxy
+                    status: 'UNTESTED',
+                } : {}),
+                // Switching a proxy back on is a request to use it again
+                ...(body.enabled === true && !current.enabled && current.status === 'DEAD' ? { status: 'UNTESTED' } : {}),
             },
         });
-        return NextResponse.json(proxy);
-    } catch (error) {
+        return NextResponse.json(publicProxy(proxy));
+    } catch (error: any) {
+        if (error?.code === 'P2002') return NextResponse.json({ error: 'Proxy already exists in pool' }, { status: 409 });
         logger.error('Proxy update failed', 'PROXY', { error: String(error) });
         return NextResponse.json({ error: 'Failed to update proxy' }, { status: 500 });
     }
@@ -86,9 +117,10 @@ export async function DELETE(req: Request) {
             return NextResponse.json({ success: true, message: 'Proxy pool purged' });
         }
 
-        if (!id) throw new Error('Proxy ID required');
+        if (!id) return badRequest('Proxy ID required');
 
-        await prisma.proxy.delete({ where: { id } });
+        const { count } = await prisma.proxy.deleteMany({ where: { id } });
+        if (count === 0) return NextResponse.json({ error: 'Proxy not found' }, { status: 404 });
         return NextResponse.json({ success: true });
     } catch (error) {
         logger.error('Proxy delete failed', 'PROXY', { error: String(error) });
@@ -97,40 +129,39 @@ export async function DELETE(req: Request) {
 }
 
 export async function PATCH(req: Request) {
+    const body = await req.json().catch(() => null);
+    if (body?.action !== 'VALIDATE_ALL') return badRequest('Invalid action');
+
     try {
-        const { action } = await req.json();
         const { validateProxyBatch } = await import('@/lib/proxy-tester');
 
-        if (action === 'VALIDATE_ALL') {
-            const proxies = await prisma.proxy.findMany({
-                where: { enabled: true }
-            });
+        // Longest untested first, so that repeated requests work through a large pool
+        const enabled = await prisma.proxy.count({ where: { enabled: true } });
+        const batch = await prisma.proxy.findMany({
+            where: { enabled: true },
+            orderBy: { lastTestedAt: { sort: 'asc', nulls: 'first' } },
+            take: VALIDATION_BATCH,
+        });
 
-            logger.info(`Validating ${proxies.length} proxies`, 'PROXY');
+        logger.info(`Validating ${batch.length} of ${enabled} proxies`, 'PROXY');
+        const results = await validateProxyBatch(batch, 25);
 
-            // Limit to top 100 for safety in single request
-            const poolToTest = proxies.slice(0, 100);
-            const results = await validateProxyBatch(poolToTest, 20);
-
-            for (const res of results) {
-                await prisma.proxy.update({
-                    where: { id: res.id },
-                    data: {
-                        status: res.success ? 'ACTIVE' : 'DEAD',
-                        lastTestedAt: new Date()
-                    }
-                });
-            }
-
-            return NextResponse.json({
-                success: true,
-                tested: results.length,
-                active: results.filter(r => r.success).length,
-                dead: results.filter(r => !r.success).length
-            });
+        const conclusive = results.filter(r => !r.localFault);
+        if (results.length > 0 && conclusive.length === 0) {
+            return NextResponse.json({ error: 'No internet connection, the proxies were not tested' }, { status: 503 });
         }
+        await prisma.$transaction(conclusive.map(r => prisma.proxy.updateMany({
+            where: { id: r.id },
+            data: { status: r.success ? 'ACTIVE' : 'DEAD', lastTestedAt: new Date() },
+        })));
 
-        return NextResponse.json({ error: 'Invalid action' }, { status: 400 });
+        return NextResponse.json({
+            success: true,
+            tested: conclusive.length,
+            active: conclusive.filter(r => r.success).length,
+            dead: conclusive.filter(r => !r.success).length,
+            remaining: enabled - batch.length,
+        });
     } catch (error: any) {
         logger.error('Proxy validation failed', 'PROXY', { error: error.message });
         return NextResponse.json({ error: 'Proxy validation failed' }, { status: 500 });

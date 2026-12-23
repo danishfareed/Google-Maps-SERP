@@ -2,10 +2,36 @@ export interface GridPoint {
     lat: number;
     lng: number;
     id?: string;
+    name?: string;
 }
 
 export type GridShape = 'SQUARE' | 'CIRCLE' | 'ZIP' | 'SMART';
 
+export const GRID_SHAPES: GridShape[] = ['SQUARE', 'CIRCLE', 'ZIP', 'SMART'];
+
+/** Upper bound for one scan. The city grids stay well below this. */
+export const MAX_GRID_POINTS = 500;
+
+const KM_PER_DEGREE = 111.111;
+/** Google Maps uses Web Mercator, which ends here. */
+const MAX_LATITUDE = 85;
+
+/** Move a coordinate by a distance in km, staying inside valid map coordinates. */
+function offsetKm(lat: number, lng: number, northKm: number, eastKm: number): { lat: number; lng: number } {
+    const kmPerLngDegree = KM_PER_DEGREE * Math.cos(Math.min(Math.abs(lat), MAX_LATITUDE) * (Math.PI / 180));
+    const newLat = lat + northKm / KM_PER_DEGREE;
+    const newLng = lng + eastKm / kmPerLngDegree;
+    return {
+        lat: Math.max(-MAX_LATITUDE, Math.min(MAX_LATITUDE, newLat)),
+        lng: newLng > 180 ? newLng - 360 : newLng < -180 ? newLng + 360 : newLng,
+    };
+}
+
+/**
+ * Lay out the points of a scan around a centre. The result depends only on the
+ * arguments: resuming a scan and comparing runs both rely on getting the same
+ * coordinates every time.
+ */
 export function generateGrid(
     centerLat: number,
     centerLng: number,
@@ -25,21 +51,15 @@ export function generateGrid(
         return generateSmartGrid(centerLat, centerLng, radiusKm);
     }
 
+    if (gridSize <= 1) return [{ lat: centerLat, lng: centerLng, id: 'sq-0-0' }];
+
     const points: GridPoint[] = [];
-    const latDelta = radiusKm / 111.111;
-    const lngDelta = radiusKm / (111.111 * Math.cos(centerLat * (Math.PI / 180)));
-
-    const startLat = centerLat - latDelta;
-    const startLng = centerLng - lngDelta;
-
-    const latStep = gridSize > 1 ? (latDelta * 2) / (gridSize - 1) : 0;
-    const lngStep = gridSize > 1 ? (lngDelta * 2) / (gridSize - 1) : 0;
+    const step = (radiusKm * 2) / (gridSize - 1);
 
     for (let i = 0; i < gridSize; i++) {
         for (let j = 0; j < gridSize; j++) {
             points.push({
-                lat: startLat + i * latStep,
-                lng: startLng + j * lngStep,
+                ...offsetKm(centerLat, centerLng, i * step - radiusKm, j * step - radiusKm),
                 id: `sq-${i}-${j}`
             });
         }
@@ -53,23 +73,15 @@ function generateCircleGrid(centerLat: number, centerLng: number, radiusKm: numb
     points.push({ lat: centerLat, lng: centerLng, id: 'center' }); // Always include center
 
     const rings = Math.floor(gridSize / 2);
-    if (rings < 1) return points;
 
     for (let r = 1; r <= rings; r++) {
         const ringRadius = (radiusKm * r) / rings;
         const numPoints = r * 6; // Hexagonal-ish distribution
 
         for (let i = 0; i < numPoints; i++) {
-            const angle = (i * 360) / numPoints;
-            const bearing = angle * (Math.PI / 180);
-
-            // Haversine-ish approximate offset
-            const latOffset = (ringRadius / 111.111) * Math.cos(bearing);
-            const lngOffset = (ringRadius / (111.111 * Math.cos(centerLat * (Math.PI / 180)))) * Math.sin(bearing);
-
+            const bearing = ((i * 360) / numPoints) * (Math.PI / 180);
             points.push({
-                lat: centerLat + latOffset,
-                lng: centerLng + lngOffset,
+                ...offsetKm(centerLat, centerLng, ringRadius * Math.cos(bearing), ringRadius * Math.sin(bearing)),
                 id: `circle-${r}-${i}`
             });
         }
@@ -78,40 +90,26 @@ function generateCircleGrid(centerLat: number, centerLng: number, radiusKm: numb
     return points;
 }
 
+/**
+ * Stand-in for real postal code points when a ZIP scan arrives without them:
+ * gridSize x gridSize points spread evenly over the whole area (sunflower layout).
+ */
 function generateZipGrid(centerLat: number, centerLng: number, radiusKm: number, gridSize: number): GridPoint[] {
-    const points: GridPoint[] = [];
-    // For Zip mode, we cluster pins semi-randomly but concentrated in sub-sectors
-    // In a real app, this would query a zip-code boundary API
-    const sectors = 4;
-    const pointsPerSector = Math.ceil((gridSize * gridSize) / sectors);
+    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+    const count = Math.max(1, gridSize * gridSize);
 
-    for (let s = 0; s < sectors; s++) {
-        const sectorAngle = (s * 360) / sectors;
-        const bearing = sectorAngle * (Math.PI / 180);
-
-        // Sector center
-        const sLat = centerLat + (radiusKm * 0.6 / 111.111) * Math.cos(bearing);
-        const sLng = centerLng + (radiusKm * 0.6 / (111.111 * Math.cos(centerLat * (Math.PI / 180)))) * Math.sin(bearing);
-
-        for (let i = 0; i < pointsPerSector; i++) {
-            const jitter = 0.2 * radiusKm;
-            const jLat = (Math.random() - 0.5) * jitter / 111.111;
-            const jLng = (Math.random() - 0.5) * jitter / (111.111 * Math.cos(sLat * (Math.PI / 180)));
-
-            points.push({
-                lat: sLat + jLat,
-                lng: sLng + jLng,
-                id: `zip-${s}-${i}`
-            });
-        }
-    }
-
-    return points;
+    return Array.from({ length: count }, (_, i) => {
+        const distance = count > 1 ? radiusKm * Math.sqrt(i / (count - 1)) : 0;
+        const bearing = i * goldenAngle;
+        return {
+            ...offsetKm(centerLat, centerLng, distance * Math.cos(bearing), distance * Math.sin(bearing)),
+            id: `zip-${i}`
+        };
+    });
 }
 
 function generateSmartGrid(centerLat: number, centerLng: number, radiusKm: number): GridPoint[] {
     const points: GridPoint[] = [];
-    const R = 6371; // Earth's radius in km
 
     // Smart grid focused on center
     points.push({ lat: centerLat, lng: centerLng, id: 'smart-center' });
@@ -129,33 +127,90 @@ function generateSmartGrid(centerLat: number, centerLng: number, radiusKm: numbe
     ];
 
     // Scale factor: map the ring configs (designed for 0-12km range) to the actual radius
-    const maxRingDist = ringConfigs[ringConfigs.length - 1].dist; // 12km
-    const scaleFactor = radiusKm / maxRingDist;
+    const scaleFactor = radiusKm / ringConfigs[ringConfigs.length - 1].dist;
 
     ringConfigs.forEach((ring, ringIdx) => {
         const actualDist = ring.dist * scaleFactor;
-        const actualSpacing = ring.spacing * scaleFactor;
-
-        // Skip rings that extend beyond the requested radius
-        if (actualDist > radiusKm && ringIdx > 1) return;
-
-        const circumference = 2 * Math.PI * actualDist;
-        const numPoints = Math.max(3, Math.floor(circumference / actualSpacing));
-        const angleStep = (2 * Math.PI) / numPoints;
+        const numPoints = Math.max(3, Math.floor((2 * Math.PI * ring.dist) / ring.spacing));
 
         for (let i = 0; i < numPoints; i++) {
-            const angle = angleStep * i;
-            // Haversine approximation for small distances
-            const latOffset = (actualDist / 111.111) * Math.cos(angle);
-            const lngOffset = (actualDist / (111.111 * Math.cos(centerLat * (Math.PI / 180)))) * Math.sin(angle);
-
+            const angle = (2 * Math.PI * i) / numPoints;
             points.push({
-                lat: centerLat + latOffset,
-                lng: centerLng + lngOffset,
+                ...offsetKm(centerLat, centerLng, actualDist * Math.cos(angle), actualDist * Math.sin(angle)),
                 id: `smart-${ringIdx}-${i}`
             });
         }
     });
 
     return points;
+}
+
+export function isValidCoordinate(lat: unknown, lng: unknown): boolean {
+    return typeof lat === 'number' && typeof lng === 'number' &&
+        Number.isFinite(lat) && Number.isFinite(lng) &&
+        Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+}
+
+export type ParsedPoints = { points: GridPoint[] } | { error: string };
+
+/**
+ * Check a hand-made or fetched list of points before it is stored or scanned.
+ * Repeated coordinates are merged: they would only be searched twice.
+ */
+export function parseCustomPoints(input: unknown): ParsedPoints {
+    if (!Array.isArray(input)) return { error: 'customPoints must be an array of { lat, lng } objects' };
+
+    const points: GridPoint[] = [];
+    const seen = new Set<string>();
+    for (const [index, raw] of input.entries()) {
+        const lat = toNumber(raw?.lat);
+        const lng = toNumber(raw?.lng);
+        if (!isValidCoordinate(lat, lng)) {
+            return { error: `customPoints[${index}] does not have a valid lat (-90 to 90) and lng (-180 to 180)` };
+        }
+        const key = `${lat.toFixed(6)},${lng.toFixed(6)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        const point: GridPoint = { lat, lng };
+        if (typeof raw.id === 'string' || typeof raw.id === 'number') point.id = String(raw.id).slice(0, 100);
+        if (typeof raw.name === 'string') point.name = raw.name.slice(0, 200);
+        points.push(point);
+    }
+    if (points.length > MAX_GRID_POINTS) {
+        return { error: `A scan can have at most ${MAX_GRID_POINTS} points, got ${points.length}` };
+    }
+    return { points };
+}
+
+/** Accepts numbers and numeric strings; anything else becomes NaN rather than 0. */
+export function toNumber(value: unknown): number {
+    if (typeof value === 'number') return value;
+    if (typeof value === 'string' && value.trim() !== '') return Number(value);
+    return NaN;
+}
+
+/** The points a stored scan has to visit. */
+export function pointsForScan(scan: {
+    customPoints: string | null;
+    centerLat: number;
+    centerLng: number;
+    radius: number;
+    gridSize: number;
+    shape: string;
+}): GridPoint[] {
+    if (scan.customPoints) {
+        let stored: unknown;
+        try {
+            stored = JSON.parse(scan.customPoints);
+        } catch {
+            throw new Error('The saved grid points of this scan are damaged. Please create the scan again.');
+        }
+        if (Array.isArray(stored) && stored.length > 0) {
+            const parsed = parseCustomPoints(stored);
+            if ('error' in parsed) throw new Error(`The saved grid points of this scan are not usable: ${parsed.error}`);
+            return parsed.points;
+        }
+    }
+    return generateGrid(scan.centerLat, scan.centerLng, scan.radius, scan.gridSize, scan.shape as GridShape);
 }
