@@ -29,7 +29,7 @@ A full review of the app against live Google Maps. Several features looked fine 
 
 #### Fixed: rank tracking
 - Tracking by Place ID never matched, because the stored IDs had extra text attached.
-- Daily and weekly scans finished without searching again. They now start a new run, also after a restart.
+- Daily and weekly scans finished without searching again. They now start a new run, also after a restart, and wait for the browser download after an update instead of failing.
 - A stopped scan was marked as completed.
 - Pins that could not be loaded counted as "not ranked". They are now shown separately and left out of every average.
 - A business could be confused with another branch or a similar name, and names in Arabic, Chinese, Cyrillic and other scripts never matched.
@@ -43,6 +43,7 @@ A full review of the app against live Google Maps. Several features looked fine 
 - Collection stalled after a few reviews and could get stuck forever.
 - Duplicates and unreadable entries counted as reviews, which made averages wrong.
 - Sentiment, dates, fake-review checks and suggestions were reworked. Figures that cannot be known from a small sample say so.
+- Reports show which reviews were read in this run and which were kept from earlier ones. Statements about owner replies use only the reviews read in this run.
 
 #### Fixed: desktop app
 - Updating from old versions keeps your data; the database is backed up first, and a damaged database can no longer replace the good backups.
