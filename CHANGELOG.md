@@ -56,7 +56,7 @@ A full review of the app against live Google Maps. Several features looked fine 
 - Requests from other websites to the app are refused, and proxy passwords and webhook secrets are never shown again after saving.
 - Updated Electron, Next.js, React and Playwright. No known vulnerabilities remain in the dependencies.
 
-Thanks to @jstott8-collab and @TideAndType, whose pull requests contributed ideas to this release.
+Thanks to jstott8-collab and TideAndType, whose pull requests contributed ideas to this release.
 
 ---
 
