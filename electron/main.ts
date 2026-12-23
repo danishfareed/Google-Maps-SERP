@@ -9,7 +9,7 @@ import {
 } from './paths';
 import { log, initLogger, LOG_DIR, LOG_FILE } from './log';
 import { setupDatabase } from './db-setup';
-import { backupDatabase, listBackups, restoreBackup } from './db-backup';
+import { backupDatabase, findGoodBackup, restoreBackup } from './db-backup';
 import { isDamagedDatabaseError } from './db-schema';
 import { startServer, stopServer } from './server';
 import { checkForUpdates, initUpdater, registerUpdateHandlers } from './updater';
@@ -345,35 +345,41 @@ async function prepareDatabase(): Promise<void> {
     if (backup) log('INFO', `Database backed up to ${backup}`);
   } catch (err: any) {
     log('ERROR', 'Database backup failed:', err.message);
+    // The app may still start, but some scans or reviews can no longer be read.
+    if (isDamagedDatabaseError(err) && !isSmokeTest) await offerRestore('Your database is damaged. Some scans or reviews may be missing.', 'Continue Without');
   }
 
   try {
     await setupDatabase();
-  } catch (err) {
-    if (isSmokeTest || !isDamagedDatabaseError(err) || !(await offerRestore(err as Error))) throw err;
+  } catch (err: any) {
+    if (isSmokeTest || !isDamagedDatabaseError(err)) throw err;
+    log('ERROR', 'The database is damaged:', err.message);
+    if (!(await offerRestore('Your database is damaged and cannot be opened.', 'Quit'))) throw err;
     await setupDatabase();
   }
 }
 
-/** The database cannot be read. Returns false when the user prefers to quit. */
-async function offerRestore(err: Error): Promise<boolean> {
-  log('ERROR', 'The database is damaged:', err.message);
-  const [latest] = listBackups(BACKUP_DIR);
-  if (!latest) return false;
+/** Returns false when there is no usable backup or the user does not want it. */
+async function offerRestore(message: string, otherwise: string): Promise<boolean> {
+  const backup = findGoodBackup(BACKUP_DIR);
+  if (!backup) {
+    log('ERROR', 'There is no undamaged backup');
+    return false;
+  }
 
-  const date = fs.statSync(latest).mtime.toLocaleString();
+  const date = fs.statSync(backup).mtime.toLocaleString();
   const { response } = await dialog.showMessageBox({
     type: 'warning',
     title: 'Database Damaged',
-    message: 'Your database is damaged and cannot be opened.',
+    message,
     detail: `The app can continue with the backup from ${date}. Scans and reviews added after that are lost. `
       + 'The damaged file is kept in the data folder.',
-    buttons: ['Restore Backup', 'Quit'],
+    buttons: ['Restore Backup', otherwise],
     defaultId: 0,
     cancelId: 1,
   });
   if (response !== 0) return false;
-  log('INFO', `Restored ${latest}, damaged file kept as ${restoreBackup(latest, getDatabasePath())}`);
+  log('INFO', `Restored ${backup}, damaged file kept as ${restoreBackup(backup, getDatabasePath())}`);
   return true;
 }
 
