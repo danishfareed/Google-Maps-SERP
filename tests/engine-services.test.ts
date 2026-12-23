@@ -135,6 +135,16 @@ describe('/api/proxies', () => {
         expect(await prisma.proxy.findUnique({ where: { id: created.id } })).toMatchObject({ password: 'topsecret', enabled: false });
         expect(await everythingLogged()).not.toContain('topsecret');
     });
+    it.each([{ host: 'other.example.com' }, { port: 7001 }, { host: 'other.example.com:7000' }])('does not send a stored password to another address (%j)', async (address) => {
+        const { id, password: mask } = await (await proxies.POST(jsonRequest('POST', { host: 'gate.example.com', port: 7000, username: 'u', password: 'topsecret' }))).json();
+        for (const password of [undefined, mask]) {
+            expect((await proxies.PUT(jsonRequest('PUT', { id, ...address, password }))).status).toBe(400);
+        }
+        expect(await prisma.proxy.findUnique({ where: { id } })).toMatchObject({ host: 'gate.example.com', port: 7000, password: 'topsecret' });
+
+        expect((await proxies.PUT(jsonRequest('PUT', { id, host: 'other.example.com', port: 7000, password: 'new' }))).status).toBe(200);
+        expect(await prisma.proxy.findUnique({ where: { id } })).toMatchObject({ host: 'other.example.com', password: 'new' });
+    });
     it('validates and reports missing entries', async () => {
         expect((await proxies.POST(jsonRequest('POST', { host: 'x y', port: 1 }))).status).toBe(400);
         await proxies.POST(jsonRequest('POST', { host: '1.2.3.4', port: 80 }));
