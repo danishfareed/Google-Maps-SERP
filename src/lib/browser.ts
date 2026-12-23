@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { chromium as pwChromium, type Browser, type LaunchOptions } from 'playwright-core';
 
 /**
@@ -31,27 +33,59 @@ export function desktopUserAgent(browser: Browser): string {
     return `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }
 
+/** No browser is installed, as opposed to one that is there but does not start. */
+export class BrowserMissingError extends Error {
+    constructor() {
+        super(missingBrowserText());
+        this.name = 'BrowserMissingError';
+    }
+}
+
+function missingBrowserText(): string {
+    if (process.env.PLAYWRIGHT_CHROMIUM_PATH) {
+        return `There is no browser at ${process.env.PLAYWRIGHT_CHROMIUM_PATH}. Correct the setting PLAYWRIGHT_CHROMIUM_PATH or remove it.`;
+    }
+    return process.env.GEORANKER_IS_ELECTRON === '1'
+        ? 'The browser that runs the searches is still being downloaded (once, about 100 MB). Try again when the notice at the bottom right is gone. If it reports a problem, start the download again there.'
+        : 'The browser that runs the searches is not installed. Run "npx playwright install chromium" in the app folder, then try again.';
+}
+
 /**
- * Launch Chromium, translating Playwright's "Executable doesn't exist" error
- * into something a user can act on.
- *
- * The desktop app downloads its browser on first run, in the background. A
- * scan started before that finishes hits Playwright's raw error, which tells
- * the user to run `npx playwright install` — advice that does not apply to an
- * installed desktop app and that users reported as an unexplained failure.
+ * Launch Chromium. Throws a BrowserMissingError when it is not installed, in
+ * place of Playwright's own advice, which does not fit the desktop app.
  */
 export async function launchChromium(options: LaunchOptions): Promise<Browser> {
     try {
         return await pwChromium.launch(options);
-    } catch (err: any) {
-        const message = String(err?.message || err);
-        if (/Executable doesn't exist|Please run the following command/i.test(message)) {
-            throw new Error(
-                'The browser engine is still being downloaded (one-time setup, about 100 MB). ' +
-                'Please wait for it to finish and try again. ' +
-                'If the download failed, retry it from the notice in the bottom right corner.'
-            );
-        }
-        throw err;
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/Executable doesn't exist/i.test(message) || isHalfInstalled(message)) throw new BrowserMissingError();
+        throw error;
     }
+}
+
+/**
+ * Whether the browser that failed to start is still being unpacked. Playwright
+ * writes a marker file into the folder of a browser once it is complete.
+ */
+function isHalfInstalled(launchError: string): boolean {
+    const folder = launchError.match(/<launching> (.+?[\\/]chromium[^\\/]*-\d+)[\\/]/)?.[1];
+    return folder !== undefined && !existsSync(path.join(folder, 'INSTALLATION_COMPLETE'));
+}
+
+/**
+ * The reason why a scan could not start its browser now, or null when one is
+ * installed. Starting it is the only reliable test: headless launches use the
+ * separate headless shell, whose path Playwright does not tell. A browser that is
+ * there but does not start is not reported here, so that the scan runs and its
+ * own error says what is wrong.
+ */
+export async function findMissingBrowser(): Promise<BrowserMissingError | null> {
+    try {
+        const browser = await launchChromium({ headless: true, ...getElectronLaunchDefaults() });
+        await browser.close().catch(() => { });
+    } catch (error) {
+        if (error instanceof BrowserMissingError) return error;
+    }
+    return null;
 }

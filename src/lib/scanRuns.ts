@@ -1,6 +1,7 @@
 import type { Scan } from '@prisma/client';
 import { prisma } from './prisma';
 import { createRunId } from './runId';
+import { listRuns, separateRun } from './runHistory';
 import { enqueueScan, isScanActive, isScanQueued, waitUntilIdle, type EnqueueResult } from './scanQueue';
 
 /** Statuses in which a scan is not doing anything and a run may be started. */
@@ -30,8 +31,14 @@ export async function startRun(scan: Scan, options: StartRunOptions = {}): Promi
         if (!IDLE_STATUSES.includes(scan.status) || !(await waitUntilIdle(scan.id))) return { ok: false, reason: 'busy' };
     }
 
-    const runId = options.resume && scan.currentRunId ? scan.currentRunId : createRunId();
-    const claimed = await prisma.scan.updateMany({
+    const current = options.resume && scan.currentRunId
+        ? (await listRuns(scan.id)).find(run => run.runId === scan.currentRunId)
+        : undefined;
+    // Older versions stored several runs under one id. The points captured in earlier ones must not
+    // pass for points of the run that continues.
+    const shared = current?.storedRunTimes ? current : null;
+    const runId = options.resume && scan.currentRunId && !shared ? scan.currentRunId : createRunId();
+    const claim = prisma.scan.updateMany({
         where: { id: scan.id, status: scan.status, currentRunId: scan.currentRunId, nextRun: scan.nextRun },
         data: {
             status: 'PENDING',
@@ -39,6 +46,7 @@ export async function startRun(scan: Scan, options: StartRunOptions = {}): Promi
             ...(options.nextRun !== undefined ? { nextRun: options.nextRun } : {}),
         },
     });
+    const [claimed] = shared ? await prisma.$transaction([claim, separateRun(scan.id, shared, runId)]) : [await claim];
     if (claimed.count === 0) return { ok: false, reason: 'changed' };
 
     // Whatever went wrong last time no longer applies; rank history alerts stay

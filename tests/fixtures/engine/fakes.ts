@@ -7,17 +7,23 @@ export const google: { search: (keyword: string, lat: number, lng: number, page:
     search: async () => [],
 };
 
-export const browserStats = { launched: 0, open: 0, proxies: [] as any[], launchOptions: null as any };
+export const browserStats = { missing: false, launched: 0, open: 0, proxies: [] as any[], launchOptions: null as any };
 
 export const scraperMock = () => ({
     scrapeGMB: (page: any, keyword: string, lat: number, lng: number) =>
         Promise.race([google.search(keyword, lat, lng, page), page.closed]),
 });
 
+class BrowserMissingError extends Error { }
+const missingBrowser = () => new BrowserMissingError('The browser is not installed.');
+
 export const browserMock = () => ({
+    BrowserMissingError,
+    findMissingBrowser: async () => (browserStats.missing ? missingBrowser() : null),
     getElectronLaunchDefaults: () => ({}),
     desktopUserAgent: () => 'test',
     launchChromium: vi.fn(async (options?: any) => {
+        if (browserStats.missing) throw missingBrowser();
         browserStats.launchOptions = options;
         browserStats.launched++;
         browserStats.open++;

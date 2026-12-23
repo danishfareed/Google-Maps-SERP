@@ -270,7 +270,7 @@ export function analyzeMarket(points: MarketPoint[], target: TargetRef = {}): Ma
 
         const inResults = point.rank === undefined ? entries.find(e => e.business.isTarget)?.rank ?? null : null;
         const rank = isRank(point.rank) ? point.rank : inResults;
-        const status = pointStatus({ rank, error: point.error, topResults: lists[i] });
+        const status = pointStatus({ rank, error: point.error });
         return { lat: point.lat, lng: point.lng, status, targetRank: status === 'ranked' ? rank : null, entries };
     });
 
@@ -357,6 +357,36 @@ function updateDetails(biz: MarketBusiness, entry: TopResult) {
         biz.categories = categories;
         biz.category = categories[0];
     }
+}
+
+/**
+ * The listings whose ranks a scan reports, when they are not simply the business it tracks.
+ * Without a Google ID a scan goes by name, and older versions accepted names that only looked alike.
+ */
+export function doubtfulMatches(points: Array<Pick<MarketPoint, 'rank' | 'targetName'>>, target: TargetRef): Array<{ name: string; count: number }> {
+    if (target.placeId?.trim() || !target.businessName?.trim()) return [];
+    const countByName = new Map<string, number>();
+    for (const { rank, targetName } of points) {
+        if (isRank(rank) && targetName) countByName.set(targetName, (countByName.get(targetName) ?? 0) + 1);
+    }
+    const tracked = normalizeName(target.businessName);
+    if ([...countByName.keys()].every(name => normalizeName(name) === tracked)) return [];
+    return [...countByName].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count);
+}
+
+const MAX_NAMED_MATCHES = 4;
+
+/** The warning about doubtful matches for the report and its exports, or null when there are none. */
+export function doubtfulMatchNote(
+    points: Parameters<typeof doubtfulMatches>[0], target: TargetRef, unit: 'pin' | 'point',
+): string | null {
+    const matches = doubtfulMatches(points, target);
+    if (matches.length === 0) return null;
+    const names = matches.slice(0, MAX_NAMED_MATCHES).map(({ name, count }) => `"${name}" (${count} ${unit}${count === 1 ? '' : 's'})`);
+    const others = matches.length - names.length;
+    if (others > 0) names.push(`${others} other${others === 1 ? '' : 's'}`);
+    const list = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0];
+    return `This scan tracks "${target.businessName!.trim()}" by name only. The ranks belong to ${list}.`;
 }
 
 /** Reviews and ratings of the businesses that reach the top 3 or top 10, unknown values left out. */

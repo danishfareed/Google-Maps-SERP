@@ -6,23 +6,22 @@ import {
 import { businessKey, cidFromPlaceId, cleanPlaceId, normalizeName, placeIdFromFeatureId, resolveCid } from '@/lib/businessIdentity';
 import { extractCidFromUrl, extractPlaceIdFromUrl } from '@/lib/analysis';
 
-const results = '[{"name":"x","rank":1}]';
-
 describe('point status', () => {
     it('separates "not in the results" from "nothing is known"', () => {
-        expect(pointStatus({ rank: 4, topResults: results })).toBe('ranked');
-        expect(pointStatus({ rank: null, topResults: results })).toBe('not_found');
-        expect(pointStatus({ rank: null, topResults: '[]', error: 'blocked' })).toBe('not_captured');
-        // How older versions stored a failed point
-        for (const empty of ['[]', ' [ ] ', '', 'null', null, undefined, []]) {
-            expect(pointStatus({ rank: null, topResults: empty })).toBe('not_captured');
-        }
+        expect(pointStatus({ rank: 4 })).toBe('ranked');
+        expect(pointStatus({ rank: null, error: 'blocked' })).toBe('not_captured');
+        expect(pointStatus({ rank: null, captured: false })).toBe('not_captured');
+    });
+
+    it('takes a point where Google has no results for a captured one', () => {
+        const point = { rank: null, topResults: '[]', error: null };
+        expect(pointStatus(point)).toBe('not_found');
     });
 });
 
 describe('summary of a run', () => {
     // 4 points captured (#1, #5, not found, not found) and one failed
-    const points = [{ rank: 1 }, { rank: 5 }, { rank: null, topResults: results }, { rank: null, topResults: results }, { rank: null, error: 'x' }];
+    const points = [{ rank: 1 }, { rank: 5 }, { rank: null }, { rank: null }, { rank: null, error: 'x' }];
 
     it('leaves failed points out and says how many there are', () => {
         const s = summarizeRanks(points);
@@ -37,7 +36,7 @@ describe('summary of a run', () => {
     it('never yields NaN or a made-up rank', () => {
         expect(summarizeRanks([])).toMatchObject({ avgRank: null, atgr: null, coverage: 0, solv: 0, visibility: 0 });
         expect(summarizeRanks([{ rank: null, error: 'x' }])).toMatchObject({ avgRank: null, atgr: null, coverage: 0, failedPoints: 1 });
-        expect(summarizeRanks([{ rank: null, topResults: results }])).toMatchObject({ avgRank: null, atgr: 21, visibility: 0 });
+        expect(summarizeRanks([{ rank: null }])).toMatchObject({ avgRank: null, atgr: 21, visibility: 0 });
     });
 
     it('gives the same figures from counts as from points', () => {
@@ -60,6 +59,8 @@ describe('statistics', () => {
         expect(concentrationLabel(10000, 3)).toBe('Too Few Points');
         expect(concentrationLabel(3000, 9)).toBe('Highly Concentrated');
         expect(concentrationLabel(0, 0)).toBe('No Data');
+        // Nine points captured, but Google lists nobody at any of them
+        expect(concentrationLabel(0, 9)).toBe('No Data');
     });
 
     it('handles empty and single values', () => {

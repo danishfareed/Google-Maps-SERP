@@ -1,8 +1,43 @@
 import { describe, expect, it } from 'vitest';
 import { analyzeCompetitors } from '@/lib/analysis';
 import { calculateThreatScore, generateInsights } from '@/lib/insightEngine';
-import { analyzeMarket, cleanCategories, parseTopResults } from '@/lib/marketAnalysis';
+import { analyzeMarket, cleanCategories, doubtfulMatches, doubtfulMatchNote, parseTopResults } from '@/lib/marketAnalysis';
 import { ACME, BOLT, CHAIN_NORTH, CHAIN_SOUTH, point, serp } from './fixtures/analytics/points';
+
+describe('ranks that may belong to another business', () => {
+    const points = [
+        { rank: 3, targetName: 'Cash For Junk Cars Inc' },
+        { rank: 5, targetName: 'Cash For Junk Cars Inc' },
+        { rank: 4, targetName: 'Cash For Junk Cars LLC' },
+        { rank: null, targetName: null },
+    ];
+
+    it('lists them when the scan goes by a name no listing has', () => {
+        expect(doubtfulMatches(points, { businessName: 'CASH FOR JUNK CARS NEAR ME' })).toEqual([
+            { name: 'Cash For Junk Cars Inc', count: 2 },
+            { name: 'Cash For Junk Cars LLC', count: 1 },
+        ]);
+    });
+
+    it('also when only some of them match', () => {
+        expect(doubtfulMatches(points, { businessName: 'Cash for Junk Cars Inc' })).toHaveLength(2);
+    });
+
+    it('stays silent for exact names, tracked ids and scans without a target', () => {
+        const silent = [[points.slice(0, 2), { businessName: ' cash for junk cars INC ' }], [points, { businessName: 'Other', placeId: 'ChIJ123' }], [points, {}]] as const;
+        for (const [found, target] of silent) {
+            expect(doubtfulMatches([...found], target)).toEqual([]);
+            expect(doubtfulMatchNote([...found], target, 'pin')).toBeNull();
+        }
+    });
+
+    it('says whose ranks they are, and does not list dozens', () => {
+        expect(doubtfulMatchNote(points, { businessName: 'Junk Cars' }, 'pin'))
+            .toBe('This scan tracks "Junk Cars" by name only. The ranks belong to "Cash For Junk Cars Inc" (2 pins) and "Cash For Junk Cars LLC" (1 pin).');
+        const many = Array.from({ length: 7 }, (_, i) => ({ rank: 1, targetName: `Junk Cars ${i}` }));
+        expect(doubtfulMatchNote(many, { businessName: 'Junk Cars' }, 'point')).toMatch(/"Junk Cars 3" \(1 point\) and 3 others\.$/);
+    });
+});
 
 describe('market analysis', () => {
     const points = [

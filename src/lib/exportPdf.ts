@@ -157,7 +157,7 @@ export function buildScanPdf(report: ExportReport, branding: Branding = DEFAULT_
     doc.setProperties({ title: `Ranking report: ${report.keyword}`, author: branding.companyName, creator: branding.companyName });
 
     overviewPage(page);
-    if (report.market.capturedPoints > 0) businessPage(page);
+    if (report.market.businesses.length > 0) businessPage(page);
     if (report.points.length > 0) gridPages(page);
     addFooters(page);
     return doc;
@@ -198,7 +198,7 @@ function drawLogo(doc: jsPDF, logo: string, width: number): number {
 
 function overviewPage(page: Page) {
     const { paint, width, report } = page;
-    const { keyword, scan, market, tracksBusiness, targetName, capturedAt } = report;
+    const { keyword, scan, market, tracksBusiness, targetName, matchNote, capturedAt } = report;
     const { summary } = market;
     const inner = width - MARGIN * 2;
 
@@ -208,6 +208,7 @@ function overviewPage(page: Page) {
     if (tracksBusiness) {
         y = paint.paragraph(`Tracked business: ${targetName ?? scan.placeId}`, MARGIN, y, inner, { size: 12, color: page.accent, bold: true }, 2);
     }
+    if (matchNote) y = paint.paragraph(matchNote, MARGIN, y, inner, { size: 9, color: RED }, 6) + 1;
     const facts = [
         capturedAt && `Captured ${capturedAt.toLocaleString('en-US', { dateStyle: 'long', timeStyle: 'short' })}`,
         gridDescription(scan) && `Grid: ${gridDescription(scan)}`,
@@ -275,7 +276,9 @@ function findings({ paint, width, report }: Page, y: number): number {
     if (leader) {
         lines.push(`${leader.label} leads ${tracksBusiness ? 'the competitors' : 'this market'} with ${percent(leader.shareOfVoice)} share of voice; it is in the top 3 at ${leader.top3Points} of ${market.capturedPoints} points.`);
     }
-    lines.push(`${market.businesses.length} different businesses appear on this grid. Concentration of the #1 positions: ${concentrationLabel(market.hhi, market.capturedPoints).toLowerCase()}.`);
+    lines.push(market.businesses.length > 0
+        ? `${market.businesses.length} different businesses appear on this grid. Concentration of the #1 positions: ${concentrationLabel(market.hhi, market.capturedPoints).toLowerCase()}.`
+        : 'Google has no results for this keyword at any captured point.');
     if (tracksBusiness) {
         const { recommendations } = generateInsights([], market.capturedPoints, null, points, scan);
         lines.push(...recommendations.slice(0, 3).map(r => `${r.action}. ${r.reason}`));

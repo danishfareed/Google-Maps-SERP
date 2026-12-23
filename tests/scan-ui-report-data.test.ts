@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { runNotice } from '@/app/scans/[id]/runNotice';
 import {
-    doubtfulMatches, gridLabel, hasTarget, latestPerLocation, noDataReason, parseListings, pinState, plannedPoints, pointTitle,
+    gridLabel, hasTarget, latestPerLocation, noDataReason, parseListings, pinState, plannedPoints, pointTitle,
 } from '@/components/scans/reportData';
 import { matchesSearch, toListItem } from '@/components/scans/scanList';
 
@@ -13,7 +14,7 @@ describe('what a pin stands for', () => {
         ['listings in a scan without a target', { rank: null, topResults: listed, error: null }, false, 'no_target'],
         ['a failed search', { rank: null, topResults: '[]', error: 'Timed out' }, true, 'no_data'],
         ['a failed search without a target', { rank: null, topResults: '[]', error: 'Timed out' }, false, 'no_data'],
-        ['an old row without listings or error', { rank: null, topResults: '[]', error: null }, true, 'no_data'],
+        ['a search without any results', { rank: null, topResults: '[]', error: null }, true, 'not_found'],
     ] as const)('%s', (_name, point, targetSet, expected) => {
         expect(pinState(point, targetSet)).toBe(expected);
     });
@@ -77,29 +78,33 @@ describe('stored scans', () => {
     });
 });
 
-describe('ranks that may belong to another business', () => {
-    const points = [
-        { rank: 3, targetName: 'Cash For Junk Cars Inc' },
-        { rank: 5, targetName: 'Cash For Junk Cars Inc' },
-        { rank: 4, targetName: 'Cash For Junk Cars LLC' },
-        { rank: null, targetName: null },
+describe('a run that was cut short', () => {
+    const runs = [
+        { runId: 'r1', runAt: '2026-01-05T12:00:00Z', resultCount: 9 },
+        { runId: 'r2', runAt: '2026-01-06T12:00:00Z', resultCount: 4 },
     ];
+    const notice = (status: string, currentRunId: string, activeRunId: string | null, captured = 9, stored = runs) =>
+        runNotice({ status, currentRunId }, stored, activeRunId, captured);
 
-    it('lists them when the scan goes by a name no listing has', () => {
-        expect(doubtfulMatches(points, { businessName: 'CASH FOR JUNK CARS NEAR ME' })).toEqual([
-            { name: 'Cash For Junk Cars Inc', pins: 2 },
-            { name: 'Cash For Junk Cars LLC', pins: 1 },
-        ]);
+    it('is named when an older run is shown in its place', () => {
+        expect(notice('FAILED', 'r3', 'r2')).toEqual({
+            tone: 'error', text: expect.stringMatching(/^The latest run failed before any pin was captured\. You are looking at the run of Jan 6, 2026/),
+        });
+        expect(notice('STOPPED', 'r3', 'r2')).toEqual({ tone: 'info', text: expect.stringMatching(/^The latest run was stopped before any pin/) });
+        // Also when one of the older runs was picked by hand
+        expect(notice('FAILED', 'r3', 'r1')!.text).toMatch(/run of Jan 5, 2026/);
     });
 
-    it('also when only some of them match', () => {
-        expect(doubtfulMatches(points, { businessName: 'Cash for Junk Cars Inc' })).toHaveLength(2);
+    it('says how far it came', () => {
+        expect(notice('FAILED', 'r2', 'r2', 4)!.text).toBe('This run failed. 4 pins were captured before that.');
+        expect(notice('FAILED', 'r2', 'r2', 1)!.text).toBe('This run failed. 1 pin was captured before that.');
+        expect(notice('FAILED', 'r1', null, 0, [])!.text).toBe('This run failed before any pin was captured.');
     });
 
-    it('stays silent for exact names, tracked ids and scans without a target', () => {
-        expect(doubtfulMatches(points.slice(0, 2), { businessName: ' cash for junk cars INC ' })).toEqual([]);
-        expect(doubtfulMatches(points, { businessName: 'Other', placeId: 'ChIJ123' })).toEqual([]);
-        expect(doubtfulMatches(points, {})).toEqual([]);
+    it('is not mentioned beside figures it does not concern', () => {
+        expect(notice('FAILED', 'r2', 'r1')).toBeNull();
+        expect(notice('STOPPED', 'r2', 'r2', 4)).toBeNull();
+        for (const status of ['COMPLETED', 'RUNNING', 'PENDING']) expect(notice(status, 'r3', 'r2')).toBeNull();
     });
 });
 

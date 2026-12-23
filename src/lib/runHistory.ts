@@ -52,10 +52,8 @@ type Int = bigint | number;
 const RUN_TIME = Prisma.sql`CASE WHEN typeof(runAt) = 'text' THEN CAST(strftime('%s', runAt) AS INTEGER) * 1000 ELSE runAt END`;
 const CAPTURE_TIME = Prisma.sql`CASE WHEN typeof(capturedAt) = 'text' THEN CAST(strftime('%s', capturedAt) AS INTEGER) * 1000 ELSE capturedAt END`;
 
-// Same rule as pointStatus() in rankMetrics.ts. octet_length() does not have to read the text.
-const CAPTURED = Prisma.sql`CASE
-    WHEN error IS NOT NULL OR (rank IS NULL AND octet_length(topResults) <= 2) THEN 0
-    ELSE 1 END`;
+// Same rule as pointStatus() in rankMetrics.ts
+const CAPTURED = Prisma.sql`error IS NULL`;
 
 // A location as one number, precise to 4 decimals like coordKey(). Much cheaper than joined text.
 const LOCATION = Prisma.sql`CAST(ROUND((lat + 90) * 10000) AS INTEGER) * 10000000 + CAST(ROUND((lng + 180) * 10000) AS INTEGER)`;
@@ -220,19 +218,33 @@ export function comparableRuns(scan: ScanState, runs: ScanRun[]): ScanRun[] {
     return finishedRuns(scan, runs).filter(run => run.summary.capturedPoints > 0);
 }
 
+/** The rows of one run, also when it shares its stored runId with others. */
+function rowsOf(scanId: string, run: ScanRun): Prisma.Sql {
+    return Prisma.sql`scanId = ${scanId} AND runId IS ${run.storedRunId} ${run.storedRunTimes
+        ? Prisma.sql`AND ${RUN_TIME} IN (${Prisma.join(run.storedRunTimes)})`
+        : Prisma.empty}`;
+}
+
+/**
+ * Gives a run that shares its stored runId an id of its own, so that it can be continued without
+ * touching the others. Does nothing unless the scan has already been given the new id: run both
+ * in one transaction.
+ */
+export function separateRun(scanId: string, run: ScanRun, newRunId: string): Prisma.PrismaPromise<number> {
+    return prisma.$executeRaw(Prisma.sql`
+        UPDATE Result SET runId = ${newRunId}
+        WHERE ${rowsOf(scanId, run)} AND EXISTS (SELECT 1 FROM Scan WHERE id = ${scanId} AND currentRunId = ${newRunId})`);
+}
+
 /** The grid points of one run, in the order they were captured. */
 export async function loadRunRows(scanId: string, run: ScanRun): Promise<RunRow[]> {
-    const ofRun = run.storedRunTimes
-        ? Prisma.sql`AND ${RUN_TIME} IN (${Prisma.join(run.storedRunTimes)})`
-        : Prisma.empty;
-
     const rows = await prisma.$queryRaw<Array<Omit<RunRow, 'runId' | 'runAt' | 'capturedAt' | 'rank'> & {
         runTime: Int; captureTime: Int; rank: Int | null; captured: Int;
     }>>(Prisma.sql`
         SELECT id, scanId, lat, lng, rank, targetName, placeId, cid, topResults, error,
                ${RUN_TIME} AS runTime, ${CAPTURE_TIME} AS captureTime, ${CAPTURED} AS captured
         FROM Result
-        WHERE scanId = ${scanId} AND runId IS ${run.storedRunId} ${ofRun}
+        WHERE ${rowsOf(scanId, run)}
         ORDER BY captureTime ASC, rowid ASC`);
 
     return onePerLocation(rows.map(row => ({ ...row, captured: Boolean(Number(row.captured)) })))

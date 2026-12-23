@@ -236,7 +236,8 @@ export default function GridEditor({ history, onChange, className = '' }: GridEd
                 >
                     {pins.map((pin, index) => (
                         <EditorPin
-                            key={pin.id}
+                            // A new marker per tool: Leaflet keeps focus listeners of a tooltip that is gone.
+                            key={`${tool}:${pin.id}`}
                             pin={pin}
                             index={index}
                             tool={tool}

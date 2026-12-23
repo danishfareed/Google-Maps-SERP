@@ -7,6 +7,7 @@ import { logger } from './logger';
 import { dispatchWebhook } from './webhookDispatcher';
 import { checkProxy } from './proxy-tester';
 import { classifyScrapeError, describeError, explainScrapeError } from './scrapeErrors';
+import { markOldFailedPins } from './oldFailedPins';
 import { identifyByName, listingIds, matchTarget } from './rankMatch';
 import { createRunId, runStartedAt } from './runId';
 import { compareRuns, pointKey, summarizeRun, type RunComparison, type RunSummary } from './runStats';
@@ -217,6 +218,8 @@ class ScanRun {
     private async capturePoints(): Promise<boolean> {
         const { scan, runId } = this;
         const points = pointsForScan(scan);
+        // An empty list stored from here on means that Google has no results
+        await markOldFailedPins();
 
         // Points captured before an interruption are kept, failed ones get another chance
         await prisma.result.deleteMany({ where: { scanId: scan.id, runId, error: { not: null } } });
@@ -552,8 +555,7 @@ class ScanRun {
         });
         for (const run of runs) {
             const previous = await prisma.result.findMany({
-                // Empty result lists of older versions were failed captures, and nobody ranks in a real one
-                where: { scanId: scan.id, runId: run.runId, topResults: { not: '[]' } },
+                where: { scanId: scan.id, runId: run.runId, error: null },
                 select: POINT_COLUMNS,
             });
             const comparison = compareRuns(previous, rows);

@@ -48,9 +48,9 @@ export default function ToolsPage() {
             const data = await res.json();
             const businesses: Business[] = data.business ? [data.business] : data.results ?? [];
             if (businesses.length > 0) setFound(businesses);
-            else if (!direct) setError((!res.ok && data.error) || 'No business was found. Check the link or name, or add the city to the search.');
+            else setError(data.error || 'No business was found. Check the link or name, or add the city to the search.');
         } catch {
-            if (!direct) setError('The app did not answer. Please try again.');
+            setError('The app did not answer. Please try again.');
         } finally {
             setSearching(false);
         }
@@ -110,7 +110,7 @@ function BusinessIds({ business: { name, address, category, placeId, cid } }: { 
                 {cid && <IdRow label="CID" value={cid} />}
                 {cid && <IdRow label="Maps link" value={cidToMapsUrl(cid)} href={cidToMapsUrl(cid)} />}
             </dl>
-            {!placeId && <p className="mt-4 text-sm text-gray-600">Google did not return a Place ID, which the review link needs.</p>}
+            {!placeId && <p className="mt-4 text-sm text-gray-600">The review link needs a Place ID, and none is known for this business.</p>}
         </Card>
     );
 }

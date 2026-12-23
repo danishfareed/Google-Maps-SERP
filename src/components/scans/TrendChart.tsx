@@ -60,7 +60,9 @@ export function TrendChart({ scanId, keyword, businessName, refreshKey }: TrendC
             <Card className="bg-gray-50 border-dashed">
                 <p className="flex items-center justify-center gap-2 text-sm text-gray-600 text-center">
                     <TrendingUp className="shrink-0 text-gray-400" size={18} />
-                    The ranking trend appears once this keyword and business have two finished runs.
+                    {data.length < 2
+                        ? 'The ranking trend appears once this scan has two finished runs with results.'
+                        : 'The business was found in fewer than two runs, so there is no trend to draw yet.'}
                 </p>
             </Card>
         );
@@ -84,7 +86,7 @@ export function TrendChart({ scanId, keyword, businessName, refreshKey }: TrendC
                         <TrendingUp size={16} className="text-blue-600" />
                         Ranking Trend
                     </h3>
-                    <p className="text-xs text-gray-600 mt-1">Average position of {businessName} for &quot;{keyword}&quot; where it was found, all scans</p>
+                    <p className="text-xs text-gray-600 mt-1">Average position of {businessName} for &quot;{keyword}&quot; where it was found, all runs of this scan</p>
                 </div>
                 <span className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold ${trend.style}`}>
                     <trend.icon size={14} /> {trend.text}

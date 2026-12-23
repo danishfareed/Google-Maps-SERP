@@ -1,5 +1,7 @@
 import { prisma } from '@/lib/prisma';
 import { NextResponse } from 'next/server';
+import { findMissingBrowser } from '@/lib/browser';
+import { listRuns } from '@/lib/runHistory';
 import { startRun } from '@/lib/scanRuns';
 import { computeNextRun } from '@/lib/scheduler';
 import { logger } from '@/lib/logger';
@@ -25,15 +27,16 @@ export async function POST(
         }
 
         if (resume && scan.status === 'COMPLETED') {
-            const failed = await prisma.result.count({ where: { scanId: id, runId: scan.currentRunId, error: { not: null } } });
-            if (failed === 0) {
+            const current = (await listRuns(id)).find(run => run.runId === scan.currentRunId);
+            if (!current?.summary.failedPoints) {
                 return NextResponse.json({ error: 'Every point of this run has been captured. Start a new run instead.' }, { status: 409 });
             }
         }
 
-        // A manual run leaves the schedule alone, unless it makes an overdue one redundant
+        // A manual run leaves the schedule alone, unless it makes an overdue one redundant. Without
+        // a browser it fails at once and replaces nothing.
         const now = new Date();
-        const overdue = scan.nextRun && scan.nextRun <= now;
+        const overdue = scan.nextRun && scan.nextRun <= now && !(await findMissingBrowser());
         const started = await startRun(scan, {
             resume,
             nextRun: overdue ? computeNextRun(scan.frequency, scan.nextRun, now) : undefined,

@@ -17,12 +17,13 @@ import { ScanHeader } from '@/components/scans/ScanHeader';
 import { TimelineBar } from '@/components/scans/TimelineBar';
 import { TrendChart } from '@/components/scans/TrendChart';
 import {
-    doubtfulMatches, hasTarget, isActive, latestPerLocation, noDataReason, parseListings, pinState, plannedPoints, pointTitle, ranksOf,
+    hasTarget, isActive, latestPerLocation, noDataReason, parseListings, pinState, plannedPoints, pointTitle, ranksOf,
     type MapPoint,
 } from '@/components/scans/reportData';
 import { useScanReport } from '@/components/scans/useScanReport';
-import { analyzeMarket } from '@/lib/marketAnalysis';
+import { analyzeMarket, doubtfulMatchNote } from '@/lib/marketAnalysis';
 import { coordKey, summarizeRanks } from '@/lib/rankMetrics';
+import { runNotice } from './runNotice';
 
 // Leaflet needs the browser, so the map is never rendered on the server
 const MapComponent = dynamic(() => import('@/components/ui/Map'), {
@@ -138,6 +139,7 @@ function Report({ data, problem, switching, reload, showRun }: ReportProps) {
     const summary = useMemo(() => summarizeRanks(captured.map(p => ({ rank: p.rank, captured: p.state !== 'no_data' }))), [captured]);
     const showsRanks = targetSet || focus !== null;
     const focusName = focus?.label ?? scan.businessName ?? undefined;
+    const matchNote = focus ? null : doubtfulMatchNote(results, scan, 'pin');
 
     const visiblePoints = useMemo(() => {
         const query = searchQuery.trim().toLowerCase();
@@ -210,6 +212,7 @@ function Report({ data, problem, switching, reload, showRun }: ReportProps) {
         const lines = [
             `Google Maps rankings for "${scan.keyword}"`,
             focusName && `Business: ${focusName}`,
+            matchNote,
             `Date: ${new Date(run?.runAt ?? scan.createdAt).toLocaleDateString('en-US', { dateStyle: 'medium' })}`,
             showsRanks && `Visibility: ${summary.visibility.toFixed(1)} of 100`,
             showsRanks && (summary.avgRank !== null
@@ -240,7 +243,7 @@ function Report({ data, problem, switching, reload, showRun }: ReportProps) {
         if (window.innerWidth < 1024) sidebarRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     };
 
-    const doubtful = focus ? [] : doubtfulMatches(results, scan);
+    const cutShort = runNotice(scan, runs, activeRunId, summary.capturedPoints);
     const others = market.businesses.filter(b => !b.isTarget);
     const leaders = others.slice(0, 3);
     const totalPins = active ? Math.max(planned.length, points.length) : points.length;
@@ -269,10 +272,10 @@ function Report({ data, problem, switching, reload, showRun }: ReportProps) {
                     {problem === 'not_found' ? 'This run no longer exists.' : 'The app did not answer. The figures below may be out of date.'}
                 </Notice>
             )}
-            {scan.status === 'FAILED' && isCurrentRun && (
-                <Notice tone="error">
-                    {summary.capturedPoints === 0 ? 'This run failed before any pin was captured.' : `This run failed. ${summary.capturedPoints} pins were captured before that.`}{' '}
-                    See <Link href="/settings" className="underline">the log in Settings</Link> for the cause.
+            {cutShort && (
+                <Notice tone={cutShort.tone}>
+                    {cutShort.text}
+                    {cutShort.tone === 'error' && <> See <Link href="/settings#logs" className="underline">the log in Settings</Link> for the cause.</>}
                 </Notice>
             )}
             {active && !isCurrentRun && (
@@ -281,7 +284,7 @@ function Report({ data, problem, switching, reload, showRun }: ReportProps) {
                 </Notice>
             )}
 
-            <TimelineBar runs={runs} activeRunId={activeRunId} onSelectRun={(runId) => showRun(runId === scan.currentRunId ? null : runId)} />
+            <TimelineBar runs={runs} activeRunId={activeRunId} currentRunId={scan.currentRunId} onSelectRun={(runId) => showRun(runId === scan.currentRunId ? null : runId)} />
 
             <div className={`space-y-6 transition-opacity ${switching ? 'opacity-50' : ''}`} aria-busy={switching}>
                 {/* Whose ranks are shown */}
@@ -306,14 +309,12 @@ function Report({ data, problem, switching, reload, showRun }: ReportProps) {
                     </div>
                 )}
 
-                {doubtful.length > 0 && (
+                {matchNote && (
                     <Notice
                         tone="warning"
                         action={<Button asChild variant="outline" size="sm"><Link href={`/scans/new?from=${encodeURIComponent(scan.id)}`}>Pick the business</Link></Button>}
                     >
-                        This scan tracks &quot;{scan.businessName}&quot; by name only. The ranks below belong to{' '}
-                        {doubtful.map(({ name, pins }) => `"${name}" (${pins} ${pins === 1 ? 'pin' : 'pins'})`).join(' and ')}.
-                        If that is not your business, set the scan up again and pick it from the list.
+                        {matchNote} If that is not your business, set the scan up again and pick it from the list.
                     </Notice>
                 )}
 
