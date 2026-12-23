@@ -115,7 +115,7 @@ The app creates virtual search points across your service area, performs real Go
 If you prefer running from source rather than the desktop app:
 
 ### Prerequisites
-- Node.js 20.9 or later — [nodejs.org](https://nodejs.org/)
+- Node.js 22.12 or later — [nodejs.org](https://nodejs.org/)
 - Git — [git-scm.com](https://git-scm.com/)
 
 ### Quick Start
@@ -131,7 +131,26 @@ npm run postal   # optional: postal codes for ZIP grids (GeoNames)
 npm run dev
 ```
 
-Open **http://localhost:3000** in your browser.
+Open **http://localhost:3000** in your browser. The app answers only on this computer, because it has no login. In a network you trust, `npm run dev -- -H 0.0.0.0` opens it to other devices. To reach it under a domain name, add `GBP_ALLOWED_HOSTS=name.example.com` to `.env`.
+
+### Update from 1.9.6 or earlier
+
+The desktop app updates as usual. A copy that you run from source needs these steps once, because its update button and `git pull` stop with an error. **Copy your database first**: older versions kept it inside the git checkout, where git replaces it.
+
+Stop the app, then run in its folder:
+
+```bash
+mkdir ../gbp-backup
+cp prisma/dev.db* ../gbp-backup/     # your scans and reviews
+git fetch origin
+git reset --hard origin/main         # discards your own code changes
+cp ../gbp-backup/dev.db* prisma/
+npm install
+npx prisma db push
+npx playwright install chromium
+```
+
+Later updates work with the button in the app again.
 
 ---
 

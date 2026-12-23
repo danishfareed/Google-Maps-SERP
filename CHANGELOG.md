@@ -13,7 +13,8 @@ A full review of the app against live Google Maps. Several features looked fine 
 - **Google shows signed-out visitors only a few reviews** (5 per business at the time of writing). The app collects all it is given, adds new ones on every rerun, and says how many of how many it has. Star counts, totals and topics still cover all reviews.
 - **Overdue daily and weekly scans start by themselves** shortly after you open the app.
 - **Free proxy import is removed.** We tested 617 proxies from the four lists: 5% could open the connection Google Maps needs, and only 4 of the 12 fastest loaded results. Adding your own proxies works as before.
-- **Running from source: the app now answers only on this computer**, because it has no login. To open it from other devices in a network you trust, use `npm start -- -H 0.0.0.0`.
+- **Running from source: the app now answers only on this computer**, because it has no login. To open it from other devices in a network you trust, use `npm run dev -- -H 0.0.0.0`.
+- **Running from source: this update needs [a few steps by hand](https://github.com/danishfareed/Google-Maps-SERP#update-from-196-or-earlier)**, once. Copy your database before you start. The desktop app updates as usual.
 - System logs older than 30 days, or beyond 5,000 entries, are deleted automatically.
 
 #### Added
@@ -44,7 +45,7 @@ A full review of the app against live Google Maps. Several features looked fine 
 - Sentiment, dates, fake-review checks and suggestions were reworked. Figures that cannot be known from a small sample say so.
 
 #### Fixed: desktop app
-- Updating from old versions keeps your data; the database is backed up first.
+- Updating from old versions keeps your data; the database is backed up first, and a damaged database can no longer replace the good backups.
 - The app recovers when its server crashes, handles busy ports, and leaves no processes behind.
 
 #### Changed

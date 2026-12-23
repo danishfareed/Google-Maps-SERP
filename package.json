@@ -25,6 +25,9 @@
   "keywords": [],
   "author": "Danish Fareed",
   "license": "MIT",
+  "engines": {
+    "node": ">=22.12"
+  },
   "dependencies": {
     "@prisma/client": "^5.22.0",
     "@radix-ui/react-dialog": "^1.1.15",
