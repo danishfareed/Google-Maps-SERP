@@ -1,5 +1,19 @@
 [
     {
+        "version": "1.10.0",
+        "date": "2026-12-22",
+        "title": "Results You Can Trust",
+        "changes": [
+            "Tracking by Place ID, scheduled scans and stopped scans now work correctly.",
+            "Scans are much faster and include address and phone number.",
+            "Delete pins from a grid before you scan.",
+            "Ranks are requested for the country being scanned. Scans abroad may shift once.",
+            "Reviews: collects all that Google shows signed-out visitors (currently 5) and adds new ones on every rerun.",
+            "Linux and Intel Mac downloads, alerts, webhook settings and white-label PDF reports.",
+            "Free proxy import is removed because those proxies rarely work. Your own proxies still do."
+        ]
+    },
+    {
         "version": "1.6.1",
         "date": "2026-02-27",
         "title": "Address Resolver Reliability Patch",

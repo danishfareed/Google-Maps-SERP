@@ -3,12 +3,20 @@
 **The #1 free, open-source Google Maps rank tracker for local SEO professionals.**
 Track your Google Business Profile rankings across a geographic grid — see exactly where you rank #1 and where you disappear from every location in your service area.
 
-[![Download for macOS](https://img.shields.io/badge/Download-macOS%20DMG-000000?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/danishfareed/Google-Maps-SERP/releases/latest)
-[![Download for Windows](https://img.shields.io/badge/Download-Windows%20Installer-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/danishfareed/Google-Maps-SERP/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE)
-[![Version](https://img.shields.io/github/v/release/danishfareed/Google-Maps-SERP?style=for-the-badge&color=green&label=Version)](https://github.com/danishfareed/Google-Maps-SERP/releases/latest)
+[![Download for macOS](https://img.shields.io/badge/Download-macOS-000000?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/danishfareed/Google-Maps-SERP/releases/latest)
+[![Download for Windows](https://img.shields.io/badge/Download-Windows-0078D6?style=for-the-badge)](https://github.com/danishfareed/Google-Maps-SERP/releases/latest)
+[![Download for Linux](https://img.shields.io/badge/Download-Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/danishfareed/Google-Maps-SERP/releases/latest)
 
-![GBP Rank Tracker — Google Maps Rank Grid Dashboard](https://github.com/danishfareed/Google-Maps-SERP/blob/main/public/preview.png?raw=true)
+[![Latest version](https://img.shields.io/github/v/release/danishfareed/Google-Maps-SERP?label=version&color=2563eb)](https://github.com/danishfareed/Google-Maps-SERP/releases/latest)
+[![Total downloads](https://img.shields.io/github/downloads/danishfareed/Google-Maps-SERP/total?label=downloads&color=16a34a)](https://github.com/danishfareed/Google-Maps-SERP/releases)
+[![GitHub stars](https://img.shields.io/github/stars/danishfareed/Google-Maps-SERP?label=stars&color=f59e0b&logo=github)](https://github.com/danishfareed/Google-Maps-SERP/stargazers)
+[![Build and package tests](https://img.shields.io/github/actions/workflow/status/danishfareed/Google-Maps-SERP/build-desktop.yml?label=build%20%26%20app%20tests)](https://github.com/danishfareed/Google-Maps-SERP/actions/workflows/build-desktop.yml)
+[![Last commit](https://img.shields.io/github/last-commit/danishfareed/Google-Maps-SERP?color=6366f1)](https://github.com/danishfareed/Google-Maps-SERP/commits/main)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![No API key needed](https://img.shields.io/badge/API%20key-not%20needed-0ea5e9)](#privacy--data-ownership)
+[![Pull requests welcome](https://img.shields.io/badge/PRs-welcome-ec4899)](#contributing)
+
+![GBP Rank Tracker: rank grid of a coffee shop in Chicago](docs/preview.jpg)
 
 ---
 
@@ -16,16 +24,22 @@ Track your Google Business Profile rankings across a geographic grid — see exa
 
 No terminal. No Node.js. No setup. **One click to install and start tracking.**
 
-| Platform | Download | Requirements |
-|----------|----------|-------------|
-| **macOS** (Apple Silicon + Intel) | [Download DMG →](https://github.com/danishfareed/Google-Maps-SERP/releases/latest) | macOS 11+ |
-| **Windows** (64-bit) | [Download Installer →](https://github.com/danishfareed/Google-Maps-SERP/releases/latest) | Windows 10/11 |
+| Platform | File | Requirements |
+|----------|------|--------------|
+| **macOS**, Apple chip (M1 and newer) | `GBP-Rank-Tracker-<version>.dmg` | macOS 13+ |
+| **macOS**, Intel chip | `GBP-Rank-Tracker-<version>-intel.dmg` | macOS 13+ |
+| **Windows**, 64-bit | `GBP-Rank-Tracker-Setup-<version>.exe` | Windows 10/11 |
+| **Linux**, any distribution | `GBP-Rank-Tracker-<version>.AppImage` | 64-bit |
+| **Linux**, Debian and Ubuntu | `GBP-Rank-Tracker-<version>.deb` | 64-bit |
 
-> **Windows users:** SmartScreen may show a security warning because the app is not yet code-signed. Click **"More info"** → **"Run anyway"**. The app is 100% open-source — inspect every line of code in this repository.
+**[Get the latest release →](https://github.com/danishfareed/Google-Maps-SERP/releases/latest)**
 
-> **macOS users:** If you see "app is damaged" or "unidentified developer", right-click the app → **Open** → click **Open** in the dialog. This is a Gatekeeper prompt for unsigned apps.
+The app is not signed with a paid certificate, so your system warns you at the first start. The full source code is in this repository.
 
-**Auto-updates included** — the app checks GitHub Releases for new versions and notifies you in-app when an update is available.
+- **Windows:** click **More info** → **Run anyway**.
+- **macOS:** open the app once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+
+**Updates:** the app checks GitHub Releases and tells you when a new version is available.
 
 ---
 
@@ -48,18 +62,20 @@ Every grid point captures the full top-20 SERP — complete competitive intellig
 ## Features
 
 ### Google Maps Rank Tracking Grid
-- **Geo-grid rank tracking** — 3×3 up to 13×13 grids with square, circle, ZIP code, or smart grid modes
+- **Geo-grid rank tracking** — square, circle, ZIP code or smart city grids
+- **Editable grids** — move or delete single pins, for example over water or outside town, and save the grid for later
 - **Real browser-based checks** — uses actual Google Maps via browser automation, not third-party APIs
 - **Track any keyword** — "plumber near me", "best pizza", "dentist", any Google Maps search
 - **Multi-run history** — track ranking changes over time with timeline comparisons
-- **Scheduled scans** — daily or weekly automated rank checks running in the background
+- **Scheduled scans** — daily or weekly rank checks while the app is open; missed ones catch up when you open it
 - **Full competitor analysis** — see which businesses dominate each zone of the map
 
 ### Google Reviews Analyzer
-- **Scrape all Google reviews** for any business — hundreds or thousands of reviews
-- **AI-powered sentiment analysis** — understand exactly what customers love and hate
-- **Fake review detection** — flag suspicious patterns, velocity spikes, and low-effort reviews
-- **150+ metrics** — rating trends, response rates, seasonal patterns, keyword extraction
+- **Collects every review Google shows to signed-out visitors** — currently 5 per business and run; reruns add new ones to those you already have
+- **Star counts, total, average and topics for all reviews**, with the change since your last run
+- **Sentiment and topics** — what customers praise and complain about
+- **Reviews to check** — flags duplicates and unusual patterns
+- **Owner replies** — reply rate, reply time and drafts for unanswered reviews
 - **Export everything** — XLSX, PDF, JSON, CSV formats
 
 ### Intelligence Dashboard
@@ -67,11 +83,12 @@ Every grid point captures the full top-20 SERP — complete competitive intellig
 - **Share of Voice** — which businesses dominate search results across your entire service area
 - **Geographic heatmaps** — color-coded grid pins showing strength and blind spots at a glance
 - **Competitor threat scoring** — automatic identification of your biggest ranking threats
-- **Rank change alerts** — notifications when your rankings move up or down
+- **Rank change alerts** — in the app, as desktop notifications, or by webhook
 
 ### Enterprise-Grade Features
-- **Proxy support** — configure proxy pools with automatic failover and dead proxy detection
-- **Bulk proxy import** — fetch free proxies from 4 sources and auto-test them
+- **Your own proxies** — add HTTP proxies of any provider, test them, and let scans rotate through them
+- **White-label PDF reports** — your company name, logo and color
+- **Webhooks** — send finished scans and rank changes to Slack, Zapier, n8n or your own server
 - **Grid presets** — save and reuse grid configurations for recurring audits
 - **Business profiles** — save frequently tracked businesses for quick access
 - **Offline postal code database** — 1.8M+ postal codes across 121 countries for ZIP-based grids
@@ -93,20 +110,12 @@ The app creates virtual search points across your service area, performs real Go
 
 ---
 
-## Screenshots
-
-| Rank Grid Map | Review Analysis | Intelligence Dashboard |
-|:---:|:---:|:---:|
-| Geographic ranking heatmap | AI sentiment & fake review detection | HHI, Share of Voice, threat scores |
-
----
-
 ## Run from Source (Developer Setup)
 
 If you prefer running from source rather than the desktop app:
 
 ### Prerequisites
-- Node.js v18+ — [nodejs.org](https://nodejs.org/)
+- Node.js 20.9 or later — [nodejs.org](https://nodejs.org/)
 - Git — [git-scm.com](https://git-scm.com/)
 
 ### Quick Start
@@ -114,8 +123,11 @@ If you prefer running from source rather than the desktop app:
 ```bash
 git clone https://github.com/danishfareed/Google-Maps-SERP.git
 cd Google-Maps-SERP
+cp .env.example .env
 npm install
+npx prisma db push
 npx playwright install chromium
+npm run postal   # optional: postal codes for ZIP grids (GeoNames)
 npm run dev
 ```
 
@@ -147,13 +159,38 @@ GBP Rank Tracker runs **100% locally on your machine**:
 | Charts | Recharts |
 | Database | SQLite (Prisma ORM) |
 | Browser Automation | Playwright (Chromium) |
-| NLP / Sentiment | wink-nlp, VADER hybrid |
+| Sentiment | Built-in word-based analysis |
 | Auto-Updates | electron-updater + GitHub Releases |
 | Export | ExcelJS, jsPDF |
 
 ---
 
 ## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for full details.
+
+### v1.10.0 — 2026-12-22
+**Results You Can Trust**
+- Tracking by Place ID, scheduled scans, stopped scans and ZIP grids now work correctly
+- Much faster scans, with address and phone number for every business that publishes them
+- Delete pins from a grid, resume scans, alerts, webhook settings and white-label PDF reports
+- Linux and Intel Mac downloads; every packaged app is started and tested before release
+- Ranks are requested for the country being scanned
+- Free proxy import removed, because those proxies rarely reach Google Maps
+
+---
+
+### v1.9.6 — 2026-09-30
+**Maps**
+- Maps use OpenStreetMap tiles, which need no API key
+
+---
+
+### v1.9.5 — 2026-09-19
+**Startup and Windows Fixes**
+- Fixed the startup crash and the browser installation on Windows
+
+---
 
 ### v1.9.4 — 2026-03-22
 **Crash Reporting**
@@ -295,6 +332,15 @@ Contributions are welcome. This is an open-source project and community improvem
 3. Commit your changes (`git commit -m 'Add your feature'`)
 4. Push to the branch (`git push origin feature/your-feature`)
 5. Open a Pull Request
+
+---
+
+## Data Sources
+
+- Maps, geocoding and city limits: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors
+- Postal codes: [GeoNames](https://www.geonames.org/), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+
+This project is not affiliated with Google.
 
 ---
 

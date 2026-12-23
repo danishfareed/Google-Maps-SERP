@@ -2,6 +2,62 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.10.0] - 2026-12-22
+
+### Results You Can Trust
+
+A full review of the app against live Google Maps. Several features looked fine but quietly did not work; this release fixes them, and every packaged app is now started and tested before it is published.
+
+#### Please note
+- **Ranks may shift once if you scan another country.** Google ranks by country as well as location. Scans now ask for the country being scanned; before, Google used the country of your own internet connection. Scans in your own country should not change.
+- **Google shows signed-out visitors only a few reviews** (5 per business at the time of writing). The app collects all it is given, adds new ones on every rerun, and says how many of how many it has. Star counts, totals and topics still cover all reviews.
+- **Overdue daily and weekly scans start by themselves** shortly after you open the app.
+- **Free proxy import is removed.** We tested 617 proxies from the four lists: 5% could open the connection Google Maps needs, and only 4 of the 12 fastest loaded results. Adding your own proxies works as before.
+- **Running from source: the app now answers only on this computer**, because it has no login. To open it from other devices in a network you trust, use `npm start -- -H 0.0.0.0`.
+- System logs older than 30 days, or beyond 5,000 entries, are deleted automatically.
+
+#### Added
+- **Delete pins from a grid** (#29): remove pins over water or outside town before a scan, with undo, restore and keyboard support. Reruns and schedules keep your grid.
+- **Linux version** (#28): AppImage and .deb, 64-bit. There is also a separate download for Intel Macs.
+- **Alerts** on the dashboard, an unread badge, and optional desktop notifications.
+- **Webhook settings**: create, edit, test and switch off webhooks. Finished review analyses can send one too.
+- **White-label PDF reports** with your company name, logo and color.
+- **Resume a scan**: search only the pins that are missing or failed.
+- **Show the ranks of any business** found in a scan, and duplicate a scan with its grid.
+- **CSV export** of reviews, and the change since the previous run.
+
+#### Fixed: rank tracking
+- Tracking by Place ID never matched, because the stored IDs had extra text attached.
+- Daily and weekly scans finished without searching again. They now start a new run, also after a restart.
+- A stopped scan was marked as completed.
+- Pins that could not be loaded counted as "not ranked". They are now shown separately and left out of every average.
+- A business could be confused with another branch or a similar name, and names in Arabic, Chinese, Cyrillic and other scripts never matched.
+- Address and phone number were always empty.
+- Typing an address and pressing Continue scanned New York, and smart city grids were discarded.
+- ZIP grids had no postal codes in the released apps.
+- Rank alerts missed businesses that dropped out of the results.
+- The Scans and Reports pages could stay frozen in the released apps.
+
+#### Fixed: reviews
+- Collection stalled after a few reviews and could get stuck forever.
+- Duplicates and unreadable entries counted as reviews, which made averages wrong.
+- Sentiment, dates, fake-review checks and suggestions were reworked. Figures that cannot be known from a small sample say so.
+
+#### Fixed: desktop app
+- Updating from old versions keeps your data; the database is backed up first.
+- The app recovers when its server crashes, handles busy ports, and leaves no processes behind.
+
+#### Changed
+- **Scans are much faster**: reading a pin takes about 1 second instead of 10 or more, plus a short pause between pins.
+- One definition for every figure: average rank (where found), coverage, ATGR (not found counts as 21) and share of the top 3.
+- New Excel and PDF reports, including a rank map drawn to scale.
+- Requests from other websites to the app are refused, and proxy passwords and webhook secrets are never shown again after saving.
+- Updated Electron, Next.js, React and Playwright. No known vulnerabilities remain in the dependencies.
+
+Thanks to @jstott8-collab and @TideAndType, whose pull requests contributed ideas to this release.
+
+---
+
 ## [1.9.6] - 2026-09-30
 
 ### Maps Actually Render — OpenStreetMap Replaces CARTO
