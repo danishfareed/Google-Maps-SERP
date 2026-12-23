@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS "Result" (
     "placeId" TEXT,
     "cid" TEXT,
     "topResults" TEXT NOT NULL,
+    "error" TEXT,
     "capturedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT "Result_scanId_fkey" FOREIGN KEY ("scanId") REFERENCES "Scan" ("id") ON DELETE CASCADE ON UPDATE CASCADE
 );
@@ -165,6 +166,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS "Proxy_host_port_key" ON "Proxy"("host", "port
 CREATE INDEX IF NOT EXISTS "Alert_read_idx" ON "Alert"("read");
 CREATE INDEX IF NOT EXISTS "Alert_scanId_idx" ON "Alert"("scanId");
 CREATE UNIQUE INDEX IF NOT EXISTS "GlobalSetting_key_key" ON "GlobalSetting"("key");
+CREATE INDEX IF NOT EXISTS "SystemLog_createdAt_idx" ON "SystemLog"("createdAt");
 CREATE INDEX IF NOT EXISTS "Webhook_enabled_idx" ON "Webhook"("enabled");
 CREATE INDEX IF NOT EXISTS "GridPreset_name_idx" ON "GridPreset"("name");
 CREATE INDEX IF NOT EXISTS "SavedBusiness_name_idx" ON "SavedBusiness"("name");
@@ -200,6 +202,7 @@ const MIGRATION_COLUMNS = [
   { table: 'Result', column: 'cid', type: 'TEXT' },
   { table: 'Scan', column: 'placeId', type: 'TEXT' },
   { table: 'Scan', column: 'customPoints', type: 'TEXT' },
+  { table: 'Result', column: 'error', type: 'TEXT' },
 ];
 
 export function setupDatabase(): void {

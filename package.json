@@ -18,7 +18,9 @@
     "electron:build:linux": "npm run electron:prepare && electron-builder --linux",
     "electron:publish": "npm run electron:prepare && electron-builder --publish always",
     "verify": "node scripts/verify-build.js --packaged",
-    "test:splash": "electron scripts/test-splash.js"
+    "test:splash": "electron scripts/test-splash.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p electron/tsconfig.json",
+    "test": "vitest run"
   },
   "keywords": [],
   "author": "Danish Fareed",
@@ -36,7 +38,7 @@
     "@types/node": "^25.1.0",
     "@types/react": "^19.2.10",
     "@types/react-dom": "^19.2.3",
-    "better-sqlite3": "^12.8.0",
+    "better-sqlite3": "^13.2.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "country-state-city": "^3.2.1",
@@ -62,12 +64,22 @@
     "wink-nlp": "^2.4.0"
   },
   "devDependencies": {
-    "@electron/rebuild": "^4.0.3",
+    "@electron/rebuild": "^4.2.1",
     "autoprefixer": "^10.4.24",
-    "electron": "^34.0.0",
-    "electron-builder": "^25.1.8",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
     "playwright": "^1.58.1",
     "postcss": "^8.5.6",
-    "tailwindcss": "^4.1.18"
+    "tailwindcss": "^4.1.18",
+    "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "exceljs": {
+      "uuid": "^11.1.1",
+      "unzipper": "^0.12.5"
+    },
+    "electron-updater": {
+      "semver": "^7.8.6"
+    }
   }
 }
