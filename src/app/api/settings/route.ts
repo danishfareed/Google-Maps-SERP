@@ -18,9 +18,17 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
-    try {
-        const { key, value } = await req.json();
+    const body = await req.json().catch(() => null);
+    const key = body?.key;
+    const value = body?.value;
+    if (typeof key !== 'string' || !/^[A-Za-z0-9_.-]{1,100}$/.test(key)) {
+        return NextResponse.json({ error: 'key must be 1 to 100 letters, digits or _ . -' }, { status: 400 });
+    }
+    if (value === undefined || value === null || typeof value === 'object') {
+        return NextResponse.json({ error: 'value must be text, a number or a boolean' }, { status: 400 });
+    }
 
+    try {
         const setting = await prisma.globalSetting.upsert({
             where: { key },
             update: { value: String(value) },

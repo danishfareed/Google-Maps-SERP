@@ -1,15 +1,27 @@
 import { NextResponse } from 'next/server';
-import { findPostalCodesByCity, findPostalCodesInBbox, findPostalCodesInRadius, hasPostalData } from '@/lib/postalLookup';
+import { Country } from 'country-state-city';
+import { logger } from '@/lib/logger';
+import { GeocoderError, nominatim } from '@/lib/nominatim';
+import { queryNeighborhoods } from '@/lib/overpass';
+import {
+    dropOverlappingPoints,
+    findPostalCodesByCity,
+    findPostalCodesInBbox,
+    findPostalCodesInRadius,
+    hasPostalData,
+    spreadPoints,
+    type PostalPoint,
+} from '@/lib/postalLookup';
 
 /**
- * Smart City Grid API — Bulletproof Edition
- * 
- * ZIP CODES: Uses GeoNames offline data (1.8M+ postal codes, 121 countries)
- *   → Instant lookups, no API calls, always available
- *   
- * NEIGHBORHOODS: Uses Overpass API (OpenStreetMap suburbs/quarters)
- *   → Deep geographic data, global coverage
- *   → Falls back to bbox grid if Overpass fails
+ * City grid API: turns a city into scan points at its postal codes or
+ * neighborhoods.
+ *
+ * ZIP CODES: offline GeoNames database, see lib/postalLookup.
+ * NEIGHBORHOODS: OpenStreetMap places via the Overpass API.
+ *
+ * When neither yields points, an evenly spaced grid over the city is returned
+ * and `source` is "grid", with a `notice` explaining why.
  */
 
 interface GridPoint {
@@ -19,345 +31,249 @@ interface GridPoint {
     id: string;
 }
 
+interface Bbox {
+    south: number;
+    north: number;
+    west: number;
+    east: number;
+}
+
+type Polygon = number[][][]; // rings of [lng, lat]; the first one is the outline
+
+/** Each point is one browser search, so larger cities are thinned out. */
+const MAX_POINTS = 100;
+const MIN_ZIP_DISTANCE_KM = 0.25;
+const MIN_NEIGHBORHOOD_DISTANCE_KM = 0.4;
+/** Fewer locations than this do not show how rankings vary across a city. */
+const MIN_POINTS = 3;
+
+/** US military mail codes carry the coordinates of bases abroad. */
+const MILITARY_MAIL = /^[AFD]PO A[AEP]$/;
+
+/** Territories OpenStreetMap files under their country but GeoNames lists separately. */
+const POSTAL_TERRITORIES: Record<string, string[]> = {
+    US: ['PR', 'VI', 'GU', 'AS', 'MP'],
+    FR: ['GP', 'MQ', 'GF', 'RE', 'YT', 'PM', 'MF', 'WF', 'NC'],
+    NO: ['SJ'],
+    FI: ['AX'],
+};
+
 export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
-    const city = searchParams.get('city');
-    const state = searchParams.get('state');
-    const country = searchParams.get('country');
-    const type = searchParams.get('type') as 'zip' | 'neighborhood';
+    const city = searchParams.get('city')?.trim();
+    const state = searchParams.get('state')?.trim();
+    const country = searchParams.get('country')?.trim();
+    const type = searchParams.get('type');
 
-    if (!city || !type) {
-        return NextResponse.json({ error: 'City and type are required' }, { status: 400 });
+    if (!city || (type !== 'zip' && type !== 'neighborhood')) {
+        return NextResponse.json({ error: 'City and type (zip or neighborhood) are required' }, { status: 400 });
     }
 
     try {
-        // ── Step 1: Geocode the city to get coordinates & bounding box ──
-        const q = [city, state, country].filter(Boolean).join(', ');
-        console.log(`[SmartGrid] Geocoding: "${q}" (type: ${type})`);
-
-        const nomRes = await fetch(
-            `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(q)}&format=json&limit=1&addressdetails=1`,
-            {
-                headers: { 'User-Agent': 'GBPRankTracker/2.0' },
-                signal: AbortSignal.timeout(15000),
-            }
-        );
-
-        const nomData = await nomRes.json();
-        if (!nomData || nomData.length === 0) {
+        const place = await findCity([city, state, country].filter(Boolean).join(', '));
+        if (!place) {
             return NextResponse.json({ error: 'City not found. Try a different name or spelling.' }, { status: 404 });
         }
 
-        const cityData = nomData[0];
-        const osmId = cityData.osm_id;
-        const osmType = cityData.osm_type;
-        const bbox = cityData.boundingbox; // [south, north, west, east]
         const cityMeta = {
-            name: cityData.display_name,
-            lat: parseFloat(cityData.lat),
-            lng: parseFloat(cityData.lon),
+            name: place.display_name as string,
+            lat: parseFloat(place.lat),
+            lng: parseFloat(place.lon),
         };
+        const [south, north, west, east] = (place.boundingbox as string[]).map(parseFloat);
+        const bbox: Bbox = { south, north, west, east };
+        const outline = toPolygons(place.geojson);
+        const countryCode = place.address?.country_code?.toUpperCase() || countryCodeOf(country || '');
 
-        // Extract country code from address details
-        const countryCode = cityData.address?.country_code?.toUpperCase() ||
-            guessCountryCode(country || '');
+        const found = type === 'zip'
+            ? getZipCodePoints(countryCode, city, bbox, outline, cityMeta)
+            : await getNeighborhoodPoints(place);
 
-        console.log(`[SmartGrid] Found: ${cityData.display_name} (${osmType} #${osmId}, CC=${countryCode})`);
+        let source: 'zip' | 'neighborhood' | 'grid' = type;
+        let notice = found.notice;
+        let points = spreadPoints(found.points, MAX_POINTS, cityMeta);
 
-        let points: GridPoint[] = [];
-
-        if (type === 'zip') {
-            points = await getZipCodePoints(countryCode, city, bbox, cityMeta.lat, cityMeta.lng);
-        } else {
-            points = await getNeighborhoodPoints(osmId, osmType, city, bbox);
-        }
-
-        // Final fallback: radial grid
         if (points.length === 0) {
-            console.log(`[SmartGrid] All methods exhausted. Using radial grid.`);
-            points = generateRadialGrid(cityMeta.lat, cityMeta.lng, city);
+            source = 'grid';
+            points = generateAreaGrid(bbox, outline, cityMeta, city);
+        } else if (found.points.length > points.length) {
+            notice = `${city} has ${found.points.length} ${type === 'zip' ? 'postal codes' : 'neighborhoods'}. ` +
+                `${points.length} of them, spread evenly over the city, were selected.`;
         }
 
-        console.log(`[SmartGrid] Returning ${points.length} grid points for "${city}"`);
-        return NextResponse.json({ points, cityMeta });
-
+        return NextResponse.json({ points, cityMeta, source, totalFound: found.points.length, notice });
     } catch (error: any) {
-        console.error('[SmartGrid] Error:', error.message || error);
+        if (error instanceof GeocoderError) {
+            return NextResponse.json({ error: error.message }, { status: error.status });
+        }
+        logger.error('City grid failed', 'GEOCODER', { city, type, error: error?.message || String(error) });
         return NextResponse.json({ error: `Failed to generate smart grid: ${error.message || 'Unknown error'}` }, { status: 500 });
     }
 }
 
+/** The best match with an area (city limits), or the best match overall. */
+async function findCity(query: string): Promise<any | null> {
+    const matches = await nominatim<any[]>('search', {
+        q: query,
+        format: 'json',
+        limit: 5,
+        addressdetails: 1,
+        polygon_geojson: 1,
+        polygon_threshold: 0.001,
+    });
+    if (!Array.isArray(matches) || matches.length === 0) return null;
+    const hasArea = (m: any) => m.osm_type === 'relation' && (m.class === 'boundary' || m.class === 'place');
+    return matches.find(hasArea) || matches[0];
+}
 
-// ═══════════════════════════════════════════════════════
-// ZIP CODES — GeoNames Offline Database (121 countries)
-// ═══════════════════════════════════════════════════════
+function countryCodeOf(name: string): string {
+    const wanted = name.toLowerCase();
+    return Country.getAllCountries()
+        .find((c) => c.name.toLowerCase() === wanted || c.isoCode.toLowerCase() === wanted)?.isoCode || '';
+}
 
-async function getZipCodePoints(
+// ── ZIP codes ───────────────────────────────────────────────────────────────
+
+function getZipCodePoints(
     countryCode: string,
     cityName: string,
-    bbox: string[] | null,
-    cityLat: number,
-    cityLng: number
-): Promise<GridPoint[]> {
-    if (!countryCode || !hasPostalData(countryCode)) {
-        console.log(`[SmartGrid] No postal data for country "${countryCode}"`);
-        if (bbox) return generateBboxGrid(bbox, 'zip', cityName);
-        return [];
+    bbox: Bbox,
+    outline: Polygon[],
+    center: { lat: number; lng: number }
+): { points: GridPoint[]; notice?: string } {
+    const sources = [countryCode, ...(POSTAL_TERRITORIES[countryCode] || [])].filter((cc) => cc && hasPostalData(cc));
+    if (sources.length === 0) {
+        return { points: [], notice: 'No postal code data is available for this country. An evenly spaced grid is used instead.' };
     }
 
-    let results: { postalCode: string; placeName: string; lat: number; lng: number }[] = [];
-
-    // ── PRIMARY: Bounding box lookup (geographically exact) ──
-    if (bbox) {
-        const south = parseFloat(bbox[0]);
-        const north = parseFloat(bbox[1]);
-        const west = parseFloat(bbox[2]);
-        const east = parseFloat(bbox[3]);
-        results = findPostalCodesInBbox(countryCode, south, north, west, east);
-        console.log(`[SmartGrid] Bbox lookup: ${results.length} postal codes within city boundary`);
+    // The box around a city also covers its neighbors, so prefer the codes that
+    // lie inside the city limits when those are known.
+    let results: PostalPoint[] = sources.flatMap((cc) =>
+        findPostalCodesInBbox(cc, bbox.south, bbox.north, bbox.west, bbox.east))
+        .filter((p) => !MILITARY_MAIL.test(p.placeName));
+    if (outline.length > 0) {
+        const inside = results.filter((p) => isInside(p, outline));
+        if (inside.length > 0) results = inside;
     }
 
-    // ── FALLBACK 1: Radius search (if bbox returned too few) ──
-    if (results.length < 3) {
-        console.log(`[SmartGrid] Bbox returned ${results.length}. Trying 25km radius from city center...`);
-        const radiusResults = findPostalCodesInRadius(countryCode, cityLat, cityLng, 25);
-        console.log(`[SmartGrid] Radius lookup: ${radiusResults.length} postal codes`);
-        if (radiusResults.length > results.length) {
-            results = radiusResults;
-        }
+    // Small towns: their only postal code can lie just outside the limits.
+    if (results.length < MIN_POINTS) {
+        const named = sources.flatMap((cc) => findPostalCodesByCity(cc, cityName))
+            .filter((p) => distanceDeg(p, center) < 0.5);
+        if (named.length > results.length) results = named;
+    }
+    if (results.length < MIN_POINTS) {
+        const nearby = sources.flatMap((cc) => findPostalCodesInRadius(cc, center.lat, center.lng, 10));
+        if (nearby.length > results.length) results = nearby;
     }
 
-    // ── FALLBACK 2: Exact city name match ──
-    if (results.length < 3) {
-        console.log(`[SmartGrid] Still few results. Trying exact name match for "${cityName}"...`);
-        const nameResults = findPostalCodesByCity(countryCode, cityName);
-        console.log(`[SmartGrid] Exact name match: ${nameResults.length} postal codes`);
-        if (nameResults.length > results.length) {
-            results = nameResults;
-        }
-    }
-
-    // Convert to grid points
-    let points = results.map((r, i) => ({
-        lat: r.lat,
-        lng: r.lng,
+    const points = dropOverlappingPoints(results, MIN_ZIP_DISTANCE_KM).map((r, i) => ({
+        lat: round6(r.lat),
+        lng: round6(r.lng),
         name: `${r.postalCode} — ${r.placeName}`,
         id: `zip-${r.postalCode}-${i}`,
     }));
-
-    // Cap at 100 for performance, sampling evenly for spatial coverage
-    if (points.length > 100) {
-        const step = Math.ceil(points.length / 100);
-        points = points.filter((_, i) => i % step === 0);
-        console.log(`[SmartGrid] Sampled to ${points.length} postal points`);
-    }
-
-    // Final fallback
-    if (points.length === 0 && bbox) {
-        console.log(`[SmartGrid] No postal matches. Using bbox grid.`);
-        return generateBboxGrid(bbox, 'zip', cityName);
-    }
-
-    return points;
+    return points.length >= MIN_POINTS
+        ? { points }
+        : { points: [], notice: `Too few postal code locations are known for ${cityName}. An evenly spaced grid is used instead.` };
 }
 
+// ── Neighborhoods ───────────────────────────────────────────────────────────
 
-
-// ═══════════════════════════════════════════════════════
-// NEIGHBORHOODS — Overpass API (OpenStreetMap)
-// ═══════════════════════════════════════════════════════
-
-async function getNeighborhoodPoints(
-    osmId: number,
-    osmType: string,
-    cityName: string,
-    bbox: string[] | null
-): Promise<GridPoint[]> {
-    // Only attempt Overpass if we have a relation or way
-    if (osmType !== 'relation' && osmType !== 'way') {
-        console.log(`[SmartGrid] OSM type is "${osmType}" — can't create area. Using bbox grid.`);
-        return bbox ? generateBboxGrid(bbox, 'neighborhood', cityName) : [];
+async function getNeighborhoodPoints(place: any): Promise<{ points: GridPoint[]; notice?: string }> {
+    const fallback = 'An evenly spaced grid is used instead.';
+    if (place.osm_type !== 'relation' && place.osm_type !== 'way') {
+        return { points: [], notice: `OpenStreetMap has no city limits for this place. ${fallback}` };
     }
-
-    const areaSetup = osmType === 'relation'
-        ? `relation(${osmId}); map_to_area->.searchArea;`
-        : `way(${osmId}); map_to_area->.searchArea;`;
-
-    // Cast a wide net for neighborhood-like places
-    const dataQuery = `
-        (
-          node["place"~"suburb|neighbourhood|neighborhood|quarter|village|hamlet"](area.searchArea);
-          way["place"~"suburb|neighbourhood|neighborhood|quarter|village|hamlet"](area.searchArea);
-          relation["place"~"suburb|neighbourhood|neighborhood|quarter|village|hamlet"](area.searchArea);
-          relation["admin_level"~"9|10|11"]["name"](area.searchArea);
-        );
-        out center;
-    `;
-
-    const fullQuery = `[out:json][timeout:30];${areaSetup}${dataQuery}`;
 
     try {
-        console.log(`[SmartGrid] Querying Overpass for neighborhoods...`);
-        const response = await fetch('https://overpass-api.de/api/interpreter', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: `data=${encodeURIComponent(fullQuery)}`,
-            signal: AbortSignal.timeout(35000),
-        });
-
-        if (!response.ok) {
-            console.warn(`[SmartGrid] Overpass HTTP ${response.status}`);
-            return bbox ? generateBboxGrid(bbox, 'neighborhood', cityName) : [];
-        }
-
-        const data = await response.json();
-        const elements = data.elements || [];
-        console.log(`[SmartGrid] Overpass returned ${elements.length} neighborhoods`);
-
-        if (elements.length === 0) {
-            return bbox ? generateBboxGrid(bbox, 'neighborhood', cityName) : [];
-        }
-
-        // Parse and deduplicate
-        const seen = new Set<string>();
+        const elements = await queryNeighborhoods(place.osm_type, Number(place.osm_id));
+        const seen = new Map<string, GridPoint[]>();
         const points: GridPoint[] = [];
-
         for (const el of elements) {
-            const lat = el.lat || el.center?.lat;
-            const lng = el.lon || el.center?.lon;
-            const name = el.tags?.name || 'Unknown';
+            const lat = el.lat ?? el.center?.lat;
+            const lng = el.lon ?? el.center?.lon;
+            const name = el.tags?.['name:en'] || el.tags?.name;
+            if (typeof lat !== 'number' || typeof lng !== 'number' || !name) continue;
 
-            if (!lat || !lng || !name) continue;
-
-            const key = `${name}-${parseFloat(lat).toFixed(3)}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-
-            points.push({
-                lat: parseFloat(lat),
-                lng: parseFloat(lng),
-                name,
-                id: `nb-${el.id}`,
-            });
+            // The same neighborhood is often mapped as a point and as an area.
+            const point = { lat: round6(lat), lng: round6(lng), name, id: `nb-${el.type}-${el.id}` };
+            const sameName = seen.get(name.toLowerCase()) || [];
+            if (sameName.some((p) => distanceDeg(p, point) < 0.05)) continue;
+            seen.set(name.toLowerCase(), [...sameName, point]);
+            points.push(point);
         }
-
-        // Cap at 200 for sanity
-        if (points.length > 200) {
-            const step = Math.ceil(points.length / 200);
-            return points.filter((_, i) => i % step === 0);
-        }
-
-        return points;
-
+        const distinct = dropOverlappingPoints(points, MIN_NEIGHBORHOOD_DISTANCE_KM);
+        return distinct.length >= MIN_POINTS
+            ? { points: distinct }
+            : { points: [], notice: `OpenStreetMap lists too few neighborhoods for this city. ${fallback}` };
     } catch (error: any) {
-        console.warn(`[SmartGrid] Overpass failed: ${error.message}. Using bbox fallback.`);
-        return bbox ? generateBboxGrid(bbox, 'neighborhood', cityName) : [];
+        logger.warn('Neighborhood lookup failed', 'GEOCODER', { error: error?.message || String(error) });
+        return { points: [], notice: `The neighborhood service (OpenStreetMap) is not answering right now. ${fallback}` };
     }
 }
 
+// ── Fallback grid ───────────────────────────────────────────────────────────
 
-// ═══════════════════════════════════════════
-// FALLBACK: Uniform grid over bounding box
-// ═══════════════════════════════════════════
-
-function generateBboxGrid(
-    bbox: string[],
-    type: string,
+function generateAreaGrid(
+    bbox: Bbox,
+    outline: Polygon[],
+    center: { lat: number; lng: number },
     city: string
 ): GridPoint[] {
-    const south = parseFloat(bbox[0]);
-    const north = parseFloat(bbox[1]);
-    const west = parseFloat(bbox[2]);
-    const east = parseFloat(bbox[3]);
+    const kmPerLng = 111 * Math.cos(center.lat * Math.PI / 180);
+    const width = (bbox.east - bbox.west) * kmPerLng;
+    const height = (bbox.north - bbox.south) * 111;
 
-    const latSpan = Math.abs(north - south);
-    const lngSpan = Math.abs(east - west);
-    const area = latSpan * lngSpan;
+    // A place without an extent of its own (a map pin) gets 8 x 8 km around it.
+    const area = width < 2 || height < 2
+        ? { south: center.lat - 4 / 111, north: center.lat + 4 / 111, west: center.lng - 4 / kmPerLng, east: center.lng + 4 / kmPerLng }
+        : bbox;
 
-    let gridSize: number;
-    if (area > 1) gridSize = 7;
-    else if (area > 0.1) gridSize = 5;
-    else gridSize = 4;
-
-    const points: GridPoint[] = [];
-    const latStep = latSpan / (gridSize + 1);
-    const lngStep = lngSpan / (gridSize + 1);
-
-    for (let i = 1; i <= gridSize; i++) {
-        for (let j = 1; j <= gridSize; j++) {
-            points.push({
-                lat: parseFloat((south + latStep * i).toFixed(6)),
-                lng: parseFloat((west + lngStep * j).toFixed(6)),
-                name: `${city} Zone ${(i - 1) * gridSize + j}`,
-                id: `grid-${i}-${j}`,
-            });
+    for (let size = width * height > 1500 ? 7 : 5; size <= 9; size += 2) {
+        const points: GridPoint[] = [];
+        for (let i = 0; i < size; i++) {
+            for (let j = 0; j < size; j++) {
+                const point = {
+                    lat: round6(area.south + (area.north - area.south) * (i + 0.5) / size),
+                    lng: round6(area.west + (area.east - area.west) * (j + 0.5) / size),
+                };
+                if (area === bbox && outline.length > 0 && !isInside(point, outline)) continue;
+                points.push({ ...point, name: `${city} Zone ${points.length + 1}`, id: `grid-${i}-${j}` });
+            }
         }
+        if (points.length >= 9) return points;
     }
 
-    console.log(`[SmartGrid] Generated ${points.length} bbox grid points`);
-    return points;
+    return generateAreaGrid({ south: 0, north: 0, west: 0, east: 0 }, [], center, city);
 }
 
+// ── Geometry ────────────────────────────────────────────────────────────────
 
-// ═══════════════════════════════════════════
-// FALLBACK: Radial grid around center
-// ═══════════════════════════════════════════
+function toPolygons(geojson: any): Polygon[] {
+    if (geojson?.type === 'Polygon') return [geojson.coordinates];
+    if (geojson?.type === 'MultiPolygon') return geojson.coordinates;
+    return [];
+}
 
-function generateRadialGrid(
-    centerLat: number,
-    centerLng: number,
-    city: string
-): GridPoint[] {
-    const points: GridPoint[] = [{
-        lat: centerLat, lng: centerLng,
-        name: `${city} Center`, id: 'radial-center',
-    }];
+function isInside(point: { lat: number; lng: number }, polygons: Polygon[]): boolean {
+    return polygons.some(([outer, ...holes]) => inRing(point, outer) && !holes.some((hole) => inRing(point, hole)));
+}
 
-    const rings = [
-        { distance: 2, count: 4 },
-        { distance: 4, count: 8 },
-        { distance: 5, count: 8 },
-    ];
-
-    for (const ring of rings) {
-        const angleStep = 360 / ring.count;
-        for (let i = 0; i < ring.count; i++) {
-            const angle = (angleStep * i) * (Math.PI / 180);
-            const latOff = (ring.distance / 111) * Math.cos(angle);
-            const lngOff = (ring.distance / (111 * Math.cos(centerLat * Math.PI / 180))) * Math.sin(angle);
-            points.push({
-                lat: parseFloat((centerLat + latOff).toFixed(6)),
-                lng: parseFloat((centerLng + lngOff).toFixed(6)),
-                name: `${city} Zone ${points.length}`,
-                id: `radial-${ring.distance}-${i}`,
-            });
-        }
+function inRing({ lat, lng }: { lat: number; lng: number }, ring: number[][]): boolean {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const [xi, yi] = ring[i];
+        const [xj, yj] = ring[j];
+        if ((yi > lat) !== (yj > lat) && lng < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside;
     }
-
-    return points;
+    return inside;
 }
 
+function distanceDeg(a: { lat: number; lng: number }, b: { lat: number; lng: number }): number {
+    return Math.hypot(a.lat - b.lat, (a.lng - b.lng) * Math.cos(a.lat * Math.PI / 180));
+}
 
-// ═══════════════════════════════════════════
-// Utility
-// ═══════════════════════════════════════════
-
-function guessCountryCode(countryName: string): string {
-    const map: Record<string, string> = {
-        'united states': 'US', 'usa': 'US', 'us': 'US', 'america': 'US',
-        'united kingdom': 'GB', 'uk': 'GB', 'great britain': 'GB', 'england': 'GB',
-        'united arab emirates': 'AE', 'uae': 'AE',
-        'canada': 'CA', 'australia': 'AU', 'germany': 'DE', 'france': 'FR',
-        'india': 'IN', 'japan': 'JP', 'brazil': 'BR', 'italy': 'IT',
-        'spain': 'ES', 'mexico': 'MX', 'china': 'CN', 'russia': 'RU',
-        'south korea': 'KR', 'netherlands': 'NL', 'saudi arabia': 'SA',
-        'switzerland': 'CH', 'turkey': 'TR', 'poland': 'PL', 'sweden': 'SE',
-        'austria': 'AT', 'belgium': 'BE', 'norway': 'NO', 'denmark': 'DK',
-        'finland': 'FI', 'ireland': 'IE', 'portugal': 'PT', 'czech republic': 'CZ',
-        'new zealand': 'NZ', 'singapore': 'SG', 'malaysia': 'MY',
-        'pakistan': 'PK', 'philippines': 'PH', 'thailand': 'TH',
-        'south africa': 'ZA', 'nigeria': 'NG', 'egypt': 'EG', 'kenya': 'KE',
-        'argentina': 'AR', 'colombia': 'CO', 'chile': 'CL', 'peru': 'PE',
-    };
-    return map[countryName.toLowerCase().trim()] || '';
+function round6(value: number): number {
+    return Math.round(value * 1e6) / 1e6;
 }

@@ -1,34 +1,33 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
+/** Subscribe to a channel; returns the function that ends the subscription. */
+function on(channel: string, callback: (state: unknown) => void): () => void {
+  const listener = (_event: unknown, state: unknown) => callback(state);
+  ipcRenderer.on(channel, listener);
+  return () => { ipcRenderer.removeListener(channel, listener); };
+}
+
+// The types for the interface are in src/components/layout/electron.ts.
 contextBridge.exposeInMainWorld('electronAPI', {
   isElectron: true,
 
-  // Auto-updater
+  getVersion: () => ipcRenderer.invoke('get-version'),
+
+  // App updates
+  getUpdateState: () => ipcRenderer.invoke('get-update-state'),
   checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
   downloadUpdate: () => ipcRenderer.invoke('download-update'),
   installUpdate: () => ipcRenderer.invoke('install-update'),
-  getVersion: () => ipcRenderer.invoke('get-version'),
+  onUpdateState: (callback: (state: unknown) => void) => on('update-state', callback),
 
-  onUpdateAvailable: (callback: (_event: any, info: any) => void) => {
-    ipcRenderer.on('update-available', callback);
-    return () => ipcRenderer.removeListener('update-available', callback);
-  },
-  onUpdateProgress: (callback: (_event: any, progress: any) => void) => {
-    ipcRenderer.on('download-progress', callback);
-    return () => ipcRenderer.removeListener('download-progress', callback);
-  },
-  onUpdateDownloaded: (callback: (_event: any) => void) => {
-    ipcRenderer.on('update-downloaded', callback);
-    return () => ipcRenderer.removeListener('update-downloaded', callback);
-  },
+  // The browser that scans run in
+  getBrowserState: () => ipcRenderer.invoke('get-browser-state'),
+  installBrowser: () => ipcRenderer.invoke('install-browser'),
+  onBrowserState: (callback: (state: unknown) => void) => on('browser-state', callback),
 
-  // Playwright status
-  onPlaywrightStatus: (callback: (_event: any, status: any) => void) => {
-    ipcRenderer.on('playwright-status', callback);
-    return () => ipcRenderer.removeListener('playwright-status', callback);
-  },
-
-  // Utility
+  // Files
   getLogPath: () => ipcRenderer.invoke('get-log-path'),
   getDataPath: () => ipcRenderer.invoke('get-data-path'),
+  openLogFolder: () => ipcRenderer.invoke('open-log-folder'),
+  openDataFolder: () => ipcRenderer.invoke('open-data-folder'),
 });

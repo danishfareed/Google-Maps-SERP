@@ -1,59 +1,37 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, session, shell } from 'electron';
+import { isSmokeTest } from './bootstrap';
+import { app, BrowserWindow, dialog, ipcMain, Menu, screen, session, shell, WebContents } from 'electron';
 import path from 'path';
 import fs from 'fs';
-import { ChildProcess, spawn, spawnSync } from 'child_process';
 import {
-  getDatabaseUrl,
   getDatabasePath,
-  getDataDir,
-  getPlaywrightBrowsersPath,
   getUserDataDir,
   isPackaged,
 } from './paths';
+import { log, initLogger, LOG_DIR, LOG_FILE } from './log';
 import { setupDatabase } from './db-setup';
-import { initUpdater, registerVersionHandlers } from './updater';
-import { ensurePlaywrightBrowser, setPlaywrightEnvVars } from './playwright-setup';
+import { backupDatabase, listBackups, restoreBackup } from './db-backup';
+import { isDamagedDatabaseError } from './db-schema';
+import { startServer, stopServer } from './server';
+import { checkForUpdates, initUpdater, registerUpdateHandlers } from './updater';
+import { ensurePlaywrightBrowser, registerBrowserHandlers, stopBrowserInstall } from './playwright-setup';
 import { writeCrashReport, checkAndReportPreviousCrash } from './crash-reporter';
+import { runSmokeTest, failSmokeTest } from './smoke-test';
 
-// ─── File Logger ──────────────────────────────────────────────────────────
-// Writes logs to userData/logs/ for crash diagnostics
-const LOG_DIR = path.join(app.getPath('userData'), 'logs');
-const LOG_FILE = path.join(LOG_DIR, 'main.log');
-const MAX_LOG_SIZE = 5 * 1024 * 1024; // 5MB
-
-function initLogger(): void {
-  try {
-    if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
-    // Rotate if too large
-    if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size > MAX_LOG_SIZE) {
-      const rotated = path.join(LOG_DIR, 'main.prev.log');
-      if (fs.existsSync(rotated)) fs.unlinkSync(rotated);
-      fs.renameSync(LOG_FILE, rotated);
-    }
-  } catch { /* best effort */ }
-}
-
-function log(level: string, ...args: any[]): void {
-  const ts = new Date().toISOString();
-  const msg = args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
-  const line = `[${ts}] [${level}] ${msg}\n`;
-  try { fs.appendFileSync(LOG_FILE, line); } catch { /* best effort */ }
-  if (level === 'ERROR') console.error(`[main]`, ...args);
-  else console.log(`[main]`, ...args);
-}
+const BACKUP_DIR = path.join(getUserDataDir(), 'backups');
+const STATE_FILE = path.join(getUserDataDir(), 'window-state.json');
+const MAX_RENDERER_RELOADS = 3;
 
 // ─── State ────────────────────────────────────────────────────────────────
 let mainWindow: BrowserWindow | null = null;
 let splashWindow: BrowserWindow | null = null;
-let serverProcess: ChildProcess | null = null;
-let serverPort: number = 3000;
+let serverPort = 0;
 let isQuitting = false;
-let serverRestartCount = 0;
-const MAX_SERVER_RESTARTS = 3;
 
-// Window state persistence
-const STATE_FILE = path.join(app.getPath('userData'), 'window-state.json');
+function getServerOrigin(): string {
+  return `http://127.0.0.1:${serverPort}`;
+}
 
+// ─── Window State ─────────────────────────────────────────────────────────
 interface WindowState {
   x?: number; y?: number;
   width: number; height: number;
@@ -61,47 +39,70 @@ interface WindowState {
 }
 
 function loadWindowState(): WindowState {
+  const fallback = { width: 1440, height: 900 };
   try {
-    if (fs.existsSync(STATE_FILE)) {
-      const data = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8'));
-      if (data.width && data.height) return data;
-    }
+    if (!fs.existsSync(STATE_FILE)) return fallback;
+    const state: WindowState = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8'));
+    if (!(state.width > 0 && state.height > 0)) return fallback;
+
+    // The monitor it was on may be gone. Keep the position only while enough
+    // of the title bar can still be grabbed.
+    const { x, y } = state;
+    const visible = x !== undefined && y !== undefined && screen.getAllDisplays().some(({ workArea }) =>
+      x + state.width > workArea.x + 100 && x < workArea.x + workArea.width - 100
+      && y >= workArea.y - 10 && y < workArea.y + workArea.height - 50);
+    return visible ? state : { width: state.width, height: state.height, isMaximized: state.isMaximized };
   } catch {
     // Corrupted state file — delete it so it doesn't fail on every launch
-    try { fs.unlinkSync(STATE_FILE); } catch { /* best effort */ }
+    fs.rmSync(STATE_FILE, { force: true });
+    return fallback;
   }
-  return { width: 1440, height: 900 };
 }
 
 function saveWindowState(win: BrowserWindow): void {
   try {
-    const bounds = win.getBounds();
-    const state: WindowState = {
-      x: bounds.x,
-      y: bounds.y,
-      width: bounds.width,
-      height: bounds.height,
-      isMaximized: win.isMaximized(),
-    };
-    fs.writeFileSync(STATE_FILE, JSON.stringify(state));
+    // The size to return to when the window is no longer maximized
+    const { x, y, width, height } = win.getNormalBounds();
+    fs.writeFileSync(STATE_FILE, JSON.stringify({ x, y, width, height, isMaximized: win.isMaximized() }));
   } catch { /* best effort */ }
 }
 
-// ─── Single Instance Lock ─────────────────────────────────────────────────
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
+// ─── Navigation Rules ─────────────────────────────────────────────────────
+function openExternally(url: string): void {
+  let protocol = '';
+  try { protocol = new URL(url).protocol; } catch { return; }
+  // Other protocols can start programs on the user's computer.
+  if (['https:', 'http:', 'mailto:'].includes(protocol)) {
+    shell.openExternal(url).catch((err) => log('ERROR', 'Could not open a link:', err.message));
+  }
 }
 
-app.on('second-instance', () => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
-  }
-});
+/** Keep every window inside the app; other links open in the user's browser. */
+function applyNavigationRules(contents: WebContents): void {
+  contents.setWindowOpenHandler(({ url }) => {
+    // An empty window that the app itself fills, used for printing reports
+    if (url === 'about:blank' || url === '') {
+      return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true } };
+    }
+    openExternally(url);
+    return { action: 'deny' };
+  });
+
+  contents.on('will-navigate', (event, url) => {
+    let origin = '';
+    try { origin = new URL(url).origin; } catch { /* not a valid address */ }
+    if (origin === getServerOrigin()) return;
+    event.preventDefault();
+    openExternally(url);
+  });
+
+  contents.on('will-attach-webview', (event) => event.preventDefault());
+}
 
 // ─── Window Creation ──────────────────────────────────────────────────────
+/** GBP_SMOKE_HIDDEN keeps a test run on a developer's machine out of the way. */
+const showWindows = !(isSmokeTest && process.env.GBP_SMOKE_HIDDEN === '1');
+
 function createSplashWindow(): BrowserWindow {
   const splash = new BrowserWindow({
     width: 400,
@@ -109,12 +110,13 @@ function createSplashWindow(): BrowserWindow {
     frame: false,
     transparent: false,
     resizable: false,
-    show: true,
+    show: showWindows,
     center: true,
     skipTaskbar: true,
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      sandbox: true,
     },
   });
 
@@ -163,54 +165,96 @@ function createMainWindow(): BrowserWindow {
     },
   });
 
-  if (state.isMaximized) win.maximize();
+  if (state.isMaximized && showWindows) win.maximize();
 
   // Save window state on resize/move (debounced)
   let saveTimeout: NodeJS.Timeout;
   const debouncedSave = () => {
     clearTimeout(saveTimeout);
-    saveTimeout = setTimeout(() => saveWindowState(win), 500);
+    saveTimeout = setTimeout(() => {
+      if (!win.isDestroyed()) saveWindowState(win);
+    }, 500);
   };
   win.on('resize', debouncedSave);
   win.on('move', debouncedSave);
 
-  // Open external links in default browser
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('http')) shell.openExternal(url);
-    return { action: 'deny' };
-  });
-
-  // Prevent navigation away from the app (security + UX)
-  win.webContents.on('will-navigate', (event, url) => {
-    const serverUrl = `http://127.0.0.1:${serverPort}`;
-    if (!url.startsWith(serverUrl)) {
-      event.preventDefault();
-      shell.openExternal(url);
-    }
-  });
-
   // macOS: hide window instead of closing (click red X)
   win.on('close', (event) => {
+    saveWindowState(win);
     if (process.platform === 'darwin' && !isQuitting) {
       event.preventDefault();
       win.hide();
-    } else {
-      saveWindowState(win);
     }
+  });
+
+  win.on('closed', () => {
+    mainWindow = null;
+  });
+
+  // The page process can end, for example when memory runs out. Without a
+  // reload the window stays blank until the app is restarted.
+  let reloads = 0;
+  win.webContents.on('render-process-gone', (_event, details) => {
+    if (details.reason === 'clean-exit' || isQuitting) return;
+    const err = new Error(`Renderer process gone: ${details.reason} (exitCode ${details.exitCode})`);
+    log('ERROR', err.message);
+    writeCrashReport(err, LOG_FILE);
+    if (++reloads <= MAX_RENDERER_RELOADS) win.webContents.reload();
   });
 
   return win;
 }
 
+/** Load a page of the app. A redirect while loading is not an error. */
+async function loadApp(win: BrowserWindow, pathname = '/'): Promise<void> {
+  try {
+    await win.loadURL(getServerOrigin() + pathname);
+  } catch (err: any) {
+    if (err?.code !== 'ERR_ABORTED') throw err;
+  }
+}
+
+/** After a server crash: show the page the user was on again. */
+function reloadAfterServerRestart(port: number): void {
+  const previousOrigin = getServerOrigin();
+  serverPort = port;
+  if (!mainWindow) return;
+
+  let pathname = '/';
+  try {
+    const current = new URL(mainWindow.webContents.getURL());
+    if (current.origin === previousOrigin) pathname = current.pathname + current.search;
+  } catch { /* start at the dashboard */ }
+  loadApp(mainWindow, pathname).catch((err) => log('ERROR', 'Failed to reload the window:', err.message));
+}
+
 // ─── Application Menu ─────────────────────────────────────────────────────
+async function checkForUpdatesFromMenu(): Promise<void> {
+  const update = await checkForUpdates();
+  if (!mainWindow) return;
+  mainWindow.show();
+  if (update.status === 'available' || update.status === 'downloading' || update.status === 'downloaded') {
+    return; // The notification in the window offers the next step.
+  }
+  await dialog.showMessageBox(mainWindow, update.status === 'error'
+    ? { type: 'warning', message: 'Could not check for updates', detail: update.error }
+    : { type: 'info', message: 'You have the latest version', detail: `GBP Rank Tracker ${app.getVersion()}` });
+}
+
 function createMenu(): void {
   const isMac = process.platform === 'darwin';
+  const updateItem: Electron.MenuItemConstructorOptions = {
+    label: 'Check for Updates…',
+    enabled: isPackaged(),
+    click: () => void checkForUpdatesFromMenu(),
+  };
 
   const template: Electron.MenuItemConstructorOptions[] = [
     ...(isMac ? [{
       label: 'GBP Rank Tracker',
       submenu: [
         { role: 'about' as const },
+        updateItem,
         { type: 'separator' as const },
         { role: 'hide' as const },
         { role: 'hideOthers' as const },
@@ -262,18 +306,19 @@ function createMenu(): void {
     {
       label: 'Help',
       submenu: [
+        ...(isMac ? [] : [updateItem, { type: 'separator' as const }]),
         {
           label: 'Open Logs Folder',
-          click: () => shell.openPath(LOG_DIR),
+          click: () => void shell.openPath(LOG_DIR),
         },
         {
           label: 'Open Data Folder',
-          click: () => shell.openPath(getUserDataDir()),
+          click: () => void shell.openPath(getUserDataDir()),
         },
         { type: 'separator' },
         {
           label: 'Report a Bug',
-          click: () => shell.openExternal('https://github.com/danishfareed/Google-Maps-SERP/issues'),
+          click: () => openExternally('https://github.com/danishfareed/Google-Maps-SERP/issues'),
         },
       ],
     },
@@ -282,233 +327,91 @@ function createMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-// ─── Server Management ───────────────────────────────────────────────────
-function getAvailablePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const net = require('net');
-    const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const port = srv.address().port;
-      srv.close(() => resolve(port));
-    });
-    srv.on('error', reject);
-  });
-}
-
-function getServerEnv(port: number): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    PORT: String(port),
-    HOSTNAME: '127.0.0.1',
-    DATABASE_URL: getDatabaseUrl(),
-    GEORANKER_DATA_DIR: getDataDir(),
-    GEORANKER_IS_ELECTRON: '1',
-    PLAYWRIGHT_BROWSERS_PATH: getPlaywrightBrowsersPath(),
-    NODE_ENV: 'production',
-  };
-}
-
-async function startNextServer(): Promise<number> {
-  // Set env vars for in-process usage
-  process.env.DATABASE_URL = getDatabaseUrl();
-  process.env.GEORANKER_DATA_DIR = getDataDir();
-  process.env.GEORANKER_IS_ELECTRON = '1';
-  process.env.PLAYWRIGHT_BROWSERS_PATH = getPlaywrightBrowsersPath();
-  setPlaywrightEnvVars();
-
-  const isDev = !isPackaged();
-
-  if (isDev) {
-    const port = parseInt(process.env.PORT || '3000', 10);
-    log('INFO', `Waiting for dev server on port ${port}...`);
-    await waitForServer(port);
-    return port;
-  }
-
-  // Production: use standalone server.js from extraResources
-  const port = await getAvailablePort();
-  const standaloneDir = path.join(process.resourcesPath, 'standalone');
-  const serverScript = path.join(standaloneDir, 'server.js');
-
-  log('INFO', `Starting standalone server on port ${port}...`);
-  log('INFO', `Server script: ${serverScript}`);
-
-  // Spawn using Electron binary with ELECTRON_RUN_AS_NODE=1
-  const child = spawn(process.execPath, [serverScript], {
-    cwd: standaloneDir,
-    env: {
-      ...getServerEnv(port),
-      ELECTRON_RUN_AS_NODE: '1',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  serverProcess = child;
-
-  child.stdout.on('data', (data: Buffer) => {
-    log('INFO', `[next] ${data.toString().trim()}`);
-  });
-
-  child.stderr.on('data', (data: Buffer) => {
-    log('ERROR', `[next] ${data.toString().trim()}`);
-  });
-
-  child.on('error', (err) => {
-    log('ERROR', 'Server process error:', err.message);
-  });
-
-  // Auto-restart if server crashes unexpectedly (max 3 attempts)
-  serverProcess.on('exit', (code, signal) => {
-    log('INFO', `Server exited with code ${code}, signal ${signal}`);
-    if (!isQuitting && code !== 0 && code !== null) {
-      serverRestartCount++;
-      if (serverRestartCount > MAX_SERVER_RESTARTS) {
-        log('ERROR', `Server crashed ${MAX_SERVER_RESTARTS} times, giving up`);
-        showFatalError('Server Error', `The app server crashed ${MAX_SERVER_RESTARTS} times and could not recover. Please reopen the app.\n\nIf this keeps happening, check the logs for details.`);
-        return;
-      }
-      log('ERROR', `Server crashed (attempt ${serverRestartCount}/${MAX_SERVER_RESTARTS}), restarting in 2s...`);
-      setTimeout(() => {
-        if (!isQuitting) {
-          startNextServer()
-            .then((newPort) => {
-              serverPort = newPort;
-              serverRestartCount = 0; // reset on successful restart
-              mainWindow?.loadURL(`http://127.0.0.1:${serverPort}`).catch((err) => {
-                log('ERROR', 'Failed to reload window after server restart:', err.message);
-              });
-              log('INFO', `Server restarted on port ${serverPort}`);
-            })
-            .catch((err) => {
-              log('ERROR', 'Server restart failed:', err.message);
-              showFatalError('Server Error', 'The app server crashed and could not restart. Please reopen the app.');
-            });
-        }
-      }, 2000);
-    }
-  });
-
-  await waitForServer(port);
-  return port;
-}
-
-async function waitForServer(port: number, timeout = 30000): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
-    try {
-      const http = require('http');
-      await new Promise<void>((resolve, reject) => {
-        const req = http.get(`http://127.0.0.1:${port}`, (res: any) => {
-          res.resume();
-          resolve();
-        });
-        req.on('error', reject);
-        req.setTimeout(1000, () => {
-          req.destroy();
-          reject(new Error('timeout'));
-        });
-      });
-      return;
-    } catch {
-      await new Promise(r => setTimeout(r, 500));
-    }
-  }
-  throw new Error(`Server did not start within ${timeout}ms`);
-}
-
-function killServer(): void {
-  if (serverProcess && !serverProcess.killed) {
-    serverProcess.removeAllListeners('exit'); // prevent restart on intentional kill
-
-    if (process.platform === 'win32' && serverProcess.pid) {
-      // On Windows, kill the entire process tree synchronously.
-      // async spawn() leaves orphaned child processes if the parent exits first.
-      try {
-        spawnSync('taskkill', ['/pid', String(serverProcess.pid), '/T', '/F'], {
-          stdio: 'ignore',
-          timeout: 5000,
-        });
-      } catch {
-        serverProcess.kill();
-      }
-    } else {
-      serverProcess.kill();
-    }
-
-    serverProcess = null;
-  }
-}
-
 // ─── Error Handling ───────────────────────────────────────────────────────
 function showFatalError(title: string, message: string): void {
   log('ERROR', `FATAL: ${title} — ${message}`);
+  if (isSmokeTest) {
+    failSmokeTest(`${title}: ${message}`);
+    return;
+  }
   dialog.showErrorBox(title, `${message}\n\nLogs: ${LOG_DIR}`);
   app.quit();
 }
 
-// ─── Database Backup ──────────────────────────────────────────────────────
-function backupDatabase(): void {
-  const dbPath = getDatabasePath();
-  if (!fs.existsSync(dbPath)) return;
-
+// ─── Database ─────────────────────────────────────────────────────────────
+async function prepareDatabase(): Promise<void> {
   try {
-    const backupDir = path.join(getUserDataDir(), 'backups');
-    if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
-
-    // Keep only last 3 backups
-    const backups = fs.readdirSync(backupDir)
-      .filter(f => f.endsWith('.db'))
-      .sort()
-      .reverse();
-    for (const old of backups.slice(2)) {
-      fs.unlinkSync(path.join(backupDir, old));
-    }
-
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupPath = path.join(backupDir, `backup-${timestamp}.db`);
-    fs.copyFileSync(dbPath, backupPath);
-    log('INFO', `Database backed up to ${backupPath}`);
+    const backup = await backupDatabase(getDatabasePath(), BACKUP_DIR, app.getVersion());
+    if (backup) log('INFO', `Database backed up to ${backup}`);
   } catch (err: any) {
     log('ERROR', 'Database backup failed:', err.message);
   }
+
+  try {
+    await setupDatabase();
+  } catch (err) {
+    if (isSmokeTest || !isDamagedDatabaseError(err) || !(await offerRestore(err as Error))) throw err;
+    await setupDatabase();
+  }
 }
 
-// ─── IPC: Expose log path ─────────────────────────────────────────────────
+/** The database cannot be read. Returns false when the user prefers to quit. */
+async function offerRestore(err: Error): Promise<boolean> {
+  log('ERROR', 'The database is damaged:', err.message);
+  const [latest] = listBackups(BACKUP_DIR);
+  if (!latest) return false;
 
+  const date = fs.statSync(latest).mtime.toLocaleString();
+  const { response } = await dialog.showMessageBox({
+    type: 'warning',
+    title: 'Database Damaged',
+    message: 'Your database is damaged and cannot be opened.',
+    detail: `The app can continue with the backup from ${date}. Scans and reviews added after that are lost. `
+      + 'The damaged file is kept in the data folder.',
+    buttons: ['Restore Backup', 'Quit'],
+    defaultId: 0,
+    cancelId: 1,
+  });
+  if (response !== 0) return false;
+  log('INFO', `Restored ${latest}, damaged file kept as ${restoreBackup(latest, getDatabasePath())}`);
+  return true;
+}
+
+// ─── IPC ──────────────────────────────────────────────────────────────────
 function registerUtilityHandlers(): void {
   ipcMain.handle('get-log-path', () => LOG_DIR);
   ipcMain.handle('get-data-path', () => getUserDataDir());
+  ipcMain.handle('open-log-folder', () => shell.openPath(LOG_DIR));
+  ipcMain.handle('open-data-folder', () => shell.openPath(getUserDataDir()));
 }
 
+// ─── Session Security ─────────────────────────────────────────────────────
 /**
  * Apply Content Security Policy to the default session.
  * Runs before any window loads content from the local Next.js server.
  *
  * Why each directive:
- *  - default-src self+localhost  : allow only our embedded server
- *  - script-src unsafe-inline/eval: required by Next.js hydration
- *  - img-src tiles+data          : Leaflet map tiles and data URIs
- *  - connect-src external APIs   : geocoding, Overpass, GitHub updates
+ *  - default-src self            : allow only our embedded server
+ *  - script-src unsafe-inline    : required by Next.js hydration
+ *  - script-src unsafe-eval      : required by the development server only
+ *  - img-src                     : map tiles, photos in Google reviews, logos
  *  - frame-src none              : no iframes (prevents clickjacking)
- *  - object-src none             : no plugins (Flash etc.)
+ *  - object-src none             : no plugins
  *  - base-uri self               : prevents base tag hijacking
+ *
+ * Geocoding and update checks run in the server and main process, so the
+ * interface itself only talks to the local server.
  */
-function applyContentSecurityPolicy(port: number): void {
-  const localOrigin = `http://127.0.0.1:${port}`;
+function applyContentSecurityPolicy(): void {
   const csp = [
-    `default-src 'self' ${localOrigin}`,
-    `script-src 'self' 'unsafe-inline' 'unsafe-eval' ${localOrigin}`,
-    `style-src 'self' 'unsafe-inline' ${localOrigin}`,
-    `font-src 'self' data: ${localOrigin}`,
+    `default-src 'self'`,
+    `script-src 'self' 'unsafe-inline'${isPackaged() ? '' : " 'unsafe-eval'"}`,
+    `style-src 'self' 'unsafe-inline'`,
+    `font-src 'self' data:`,
     // Map tiles come from OpenStreetMap (no API key). Leaflet's marker images
-    // are bundled with the app, so they load from ${localOrigin} — no CDN
-    // origin is needed here.
-    `img-src 'self' data: blob: ${localOrigin} https://*.openstreetmap.org`,
-    // External APIs this app uses:
-    //  - nominatim: address geocoding
-    //  - overpass-api: smart grid neighborhood lookup
-    //  - api.github.com: update version check
-    //  - objects.githubusercontent.com: update download
-    `connect-src 'self' ${localOrigin} https://nominatim.openstreetmap.org https://overpass-api.de https://api.github.com https://objects.githubusercontent.com https://github.com`,
+    // are bundled with the app, so no CDN origin is needed here.
+    `img-src 'self' data: blob: https://*.openstreetmap.org https://*.googleusercontent.com https://*.ggpht.com https://*.gstatic.com https://*.googleapis.com`,
+    `connect-src 'self'${isPackaged() ? '' : ' ws:'}`,
     `frame-src 'none'`,
     `object-src 'none'`,
     `base-uri 'self'`,
@@ -516,93 +419,77 @@ function applyContentSecurityPolicy(port: number): void {
   ].join('; ');
 
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    if (!details.url.startsWith(`${getServerOrigin()}/`)) {
+      callback({});
+      return;
+    }
     callback({
       responseHeaders: {
         ...details.responseHeaders,
         'Content-Security-Policy': [csp],
         'X-Content-Type-Options': ['nosniff'],
         'X-Frame-Options': ['DENY'],
-        'Referrer-Policy': ['no-referrer'],
+        // OpenStreetMap answers requests without a Referer with an "Access
+        // blocked" picture in place of the map tile. This policy sends other
+        // sites the local address only, never the page.
+        'Referrer-Policy': ['strict-origin-when-cross-origin'],
       },
     });
   });
 }
 
+function applyPermissionRules(): void {
+  const allowed = new Set(['notifications', 'clipboard-read', 'clipboard-sanitized-write', 'fullscreen']);
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => {
+    callback(contents?.getURL().startsWith(`${getServerOrigin()}/`) && allowed.has(permission));
+  });
+  session.defaultSession.setPermissionCheckHandler((_contents, permission, origin) =>
+    origin.replace(/\/$/, '') === getServerOrigin() && allowed.has(permission));
+}
+
 // ─── App Lifecycle ────────────────────────────────────────────────────────
-app.whenReady().then(async () => {
+async function start(): Promise<void> {
   initLogger();
   log('INFO', `App starting. Version ${app.getVersion()}, packaged=${isPackaged()}`);
   log('INFO', `Platform: ${process.platform} ${process.arch}, Electron ${process.versions.electron}`);
   log('INFO', `User data: ${getUserDataDir()}`);
 
   try {
-    // Create menu bar
     createMenu();
-
-    // Show splash
+    applyPermissionRules();
     splashWindow = createSplashWindow();
 
-    // Backup DB before any migrations
-    log('INFO', 'Backing up database...');
-    backupDatabase();
-
-    // Setup database
-    log('INFO', 'Setting up database...');
     updateSplashStatus('Initializing database...');
-    setupDatabase();
+    await prepareDatabase();
 
-    // Start server
-    log('INFO', 'Starting server...');
     updateSplashStatus('Starting server...');
-    serverPort = await startNextServer();
+    serverPort = await startServer({
+      onRestarted: reloadAfterServerRestart,
+      onGaveUp: (message) => showFatalError('Server Error', message),
+    });
     log('INFO', `Server ready on port ${serverPort}`);
 
-    // Apply Content Security Policy now that we know the server port
-    applyContentSecurityPolicy(serverPort);
+    // The interface asks for these as soon as it loads
+    registerUpdateHandlers();
+    registerBrowserHandlers();
+    registerUtilityHandlers();
+    applyContentSecurityPolicy();
 
-    // Create and show main window
-    mainWindow = createMainWindow();
     updateSplashStatus('Loading interface...');
-    await mainWindow.loadURL(`http://127.0.0.1:${serverPort}`);
+    mainWindow = createMainWindow();
+    await loadApp(mainWindow);
 
-    mainWindow.show();
+    if (showWindows) mainWindow.show();
     closeSplash();
 
-    // Check for crash reports from the previous session
-    checkAndReportPreviousCrash();
-
-    // Register IPC handlers
-    registerVersionHandlers();
-    registerUtilityHandlers();
-
-    // Initialize auto-updater (production only)
-    if (isPackaged()) {
-      initUpdater(mainWindow);
+    if (isSmokeTest) {
+      await runSmokeTest(mainWindow, getServerOrigin());
+      return;
     }
 
-    // Check Playwright browsers in background
-    ensurePlaywrightBrowser(mainWindow)
-      .then((installed) => {
-        if (installed) setPlaywrightEnvVars();
-      })
-      .catch((err: any) => {
-        // Recoverable: the scanner falls back to system Chrome.
-        log('ERROR', 'Browser setup failed:', err?.message || String(err));
-      });
-
-    mainWindow.on('closed', () => {
-      mainWindow = null;
-    });
-
-    // Capture renderer process crashes
-    mainWindow.webContents.on('render-process-gone', (_event, details) => {
-      if (details.reason !== 'clean-exit') {
-        const err = new Error(`Renderer process gone: ${details.reason} (exitCode ${details.exitCode})`);
-        log('ERROR', err.message);
-        writeCrashReport(err, LOG_FILE);
-      }
-    });
-
+    void ensurePlaywrightBrowser(mainWindow);
+    if (isPackaged()) initUpdater(mainWindow);
+    await checkAndReportPreviousCrash(mainWindow);
   } catch (err: any) {
     log('ERROR', 'Fatal startup error:', err.message, err.stack);
     closeSplash();
@@ -611,14 +498,32 @@ app.whenReady().then(async () => {
       `GBP Rank Tracker could not start.\n\n${err.message}`
     );
   }
+}
+
+app.on('web-contents-created', (_event, contents) => applyNavigationRules(contents));
+
+// Without the lock, another instance is running and has been told to show itself
+// (second-instance). This one must not touch the database or the log.
+if (app.requestSingleInstanceLock()) {
+  // Groups the windows under the installed shortcut and lets notifications
+  // show the app's name. Must equal appId in electron-builder.yml.
+  app.setAppUserModelId('com.gbpranktracker.desktop');
+  void app.whenReady().then(start);
+} else {
+  if (isSmokeTest) failSmokeTest('Another instance is using the same data folder');
+  app.quit();
+}
+
+app.on('second-instance', () => {
+  const win = mainWindow || splashWindow;
+  if (!win) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
 });
 
 // macOS: re-show window when clicking dock icon
-app.on('activate', () => {
-  if (mainWindow) {
-    mainWindow.show();
-  }
-});
+app.on('activate', () => mainWindow?.show());
 
 // macOS: hide window on close, only quit via Cmd+Q or menu
 app.on('before-quit', () => {
@@ -626,14 +531,14 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    killServer();
-    app.quit();
-  }
+  // On macOS this only happens while quitting. The splash screen closes after
+  // the main window exists, so it never triggers this.
+  app.quit();
 });
 
 app.on('will-quit', () => {
-  killServer();
+  stopBrowserInstall();
+  stopServer();
 });
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -654,28 +559,24 @@ function updateSplashStatus(message: string): void {
 }
 
 function closeSplash(): void {
-  if (splashWindow && !splashWindow.isDestroyed()) {
-    splashWindow.close();
-    splashWindow = null;
-  }
+  if (splashWindow && !splashWindow.isDestroyed()) splashWindow.close();
+  splashWindow = null;
 }
 
 // ─── Global Error Handlers ────────────────────────────────────────────────
 process.on('uncaughtException', (err) => {
-  log('ERROR', 'Uncaught exception:', err.message, err.stack);
-  writeCrashReport(err, LOG_FILE);
+  log('ERROR', 'Uncaught exception:', err.message, err.stack || '');
+  if (isSmokeTest) failSmokeTest(`Uncaught exception: ${err.message}`);
+  else writeCrashReport(err, LOG_FILE);
 });
 
 process.on('unhandledRejection', (err: any) => {
-  log('ERROR', 'Unhandled rejection:', err?.message || err);
-  if (err instanceof Error) writeCrashReport(err, LOG_FILE);
+  log('ERROR', 'Unhandled rejection:', err?.message || String(err));
+  if (isSmokeTest) failSmokeTest(`Unhandled rejection: ${err?.message || err}`);
+  else if (err instanceof Error) writeCrashReport(err, LOG_FILE);
 });
 
-// Windows: handle Ctrl+Break and system shutdown signals
-if (process.platform === 'win32') {
-  process.on('SIGBREAK', () => {
-    isQuitting = true;
-    killServer();
-    app.quit();
-  });
+// Ctrl+C and Ctrl+Break in a terminal, `kill`, and session end on Linux
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) {
+  if (signal !== 'SIGBREAK' || process.platform === 'win32') process.on(signal, () => app.quit());
 }

@@ -1,25 +1,31 @@
 import { NextResponse } from 'next/server';
+import { logger } from '@/lib/logger';
+import { GeocoderError, nominatim } from '@/lib/nominatim';
+
+/** "40.7128, -74.0060" typed or pasted instead of an address. */
+function parseCoordinates(input: string): { lat: number; lng: number } | null {
+    const match = input.trim().match(/^(-?\d{1,2}(?:\.\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:\.\d+)?)$/);
+    if (!match) return null;
+    const lat = parseFloat(match[1]);
+    const lng = parseFloat(match[2]);
+    return Math.abs(lat) <= 90 && Math.abs(lng) <= 180 ? { lat, lng } : null;
+}
 
 export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
-    const address = searchParams.get('address');
+    const address = searchParams.get('address')?.trim();
 
     if (!address) {
         return NextResponse.json({ error: 'Address is required' }, { status: 400 });
     }
 
-    try {
-        // Using Nominatim (OpenStreetMap) for free geocoding
-        const response = await fetch(
-            `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(address)}&limit=1`,
-            {
-                headers: {
-                    'User-Agent': 'GBPRankTracker/1.0',
-                },
-            }
-        );
+    const coordinates = parseCoordinates(address);
+    if (coordinates) {
+        return NextResponse.json({ ...coordinates, display_name: `${coordinates.lat}, ${coordinates.lng}` });
+    }
 
-        const data = await response.json();
+    try {
+        const data = await nominatim<any[]>('search', { format: 'json', q: address, limit: 1 });
 
         if (data && data.length > 0) {
             return NextResponse.json({
@@ -31,7 +37,10 @@ export async function GET(request: Request) {
 
         return NextResponse.json({ error: 'Address not found' }, { status: 404 });
     } catch (error) {
-        console.error('Geocoding error:', error);
+        if (error instanceof GeocoderError) {
+            return NextResponse.json({ error: error.message }, { status: error.status });
+        }
+        logger.error('Geocoding failed', 'GEOCODER', { error: String(error) });
         return NextResponse.json({ error: 'Geocoding failed' }, { status: 500 });
     }
 }

@@ -5,80 +5,56 @@ directories:
   output: dist-electron
   buildResources: build-resources
 
-# Skip electron-builder's dependency resolution — we use a manual whitelist
-# and rebuild better-sqlite3 ourselves via @electron/rebuild
+# Merged into the packaged package.json. The .deb package needs a homepage;
+# desktopName lets Linux desktops match the window to its menu entry.
+extraMetadata:
+  homepage: https://github.com/danishfareed/Google-Maps-SERP
+  desktopName: gbp-rank-tracker.desktop
+
+# better-sqlite3 ships ready-made binaries for every platform that work with any
+# Electron version, so nothing is compiled.
 npmRebuild: false
 
-# Only Electron main-process files + exact dependencies
+# Only Electron main-process files + exact dependencies.
+# scripts/verify-build.js compares this list with what the main process requires.
 files:
   - "package.json"
   - "electron/dist/**"
-  - "electron/splash.html"
   - "!node_modules/**"
   # playwright-core: bundled so the app can download its own browser without
   # requiring Node/npx on the user's machine, and so the browser revision
   # always matches the one the scanner looks for. Unpacked below — a child
   # process cannot execute cli.js from inside the asar archive.
   - "node_modules/playwright-core/**"
-  # electron-updater + better-sqlite3 and all transitive deps
+  - "!node_modules/playwright-core/lib/vite/**"
+  - "!node_modules/playwright-core/types/**"
+  # better-sqlite3: scripts/after-pack.js keeps only the binary of the platform
+  - "node_modules/better-sqlite3/package.json"
+  - "node_modules/better-sqlite3/lib/**"
+  - "node_modules/better-sqlite3/prebuilds/**"
+  # electron-updater and its dependencies
   - "node_modules/argparse/**"
-  - "node_modules/base64-js/**"
-  - "node_modules/better-sqlite3/**"
-  - "node_modules/bindings/**"
-  - "node_modules/bl/**"
-  - "node_modules/buffer/**"
   - "node_modules/builder-util-runtime/**"
-  - "node_modules/chownr/**"
   - "node_modules/debug/**"
-  - "node_modules/decompress-response/**"
-  - "node_modules/deep-extend/**"
-  - "node_modules/detect-libc/**"
   - "node_modules/electron-updater/**"
-  - "node_modules/end-of-stream/**"
-  - "node_modules/expand-template/**"
-  - "node_modules/file-uri-to-path/**"
-  - "node_modules/fs-constants/**"
   - "node_modules/fs-extra/**"
-  - "node_modules/github-from-package/**"
   - "node_modules/graceful-fs/**"
-  - "node_modules/ieee754/**"
-  - "node_modules/inherits/**"
-  - "node_modules/ini/**"
   - "node_modules/js-yaml/**"
   - "node_modules/jsonfile/**"
   - "node_modules/lazy-val/**"
   - "node_modules/lodash.escaperegexp/**"
   - "node_modules/lodash.isequal/**"
-  - "node_modules/mimic-response/**"
-  - "node_modules/minimist/**"
-  - "node_modules/mkdirp-classic/**"
   - "node_modules/ms/**"
-  - "node_modules/napi-build-utils/**"
-  - "node_modules/node-abi/**"
-  - "node_modules/once/**"
-  - "node_modules/prebuild-install/**"
-  - "node_modules/pump/**"
-  - "node_modules/rc/**"
-  - "node_modules/readable-stream/**"
-  - "node_modules/safe-buffer/**"
   - "node_modules/sax/**"
   - "node_modules/semver/**"
-  - "node_modules/simple-concat/**"
-  - "node_modules/simple-get/**"
-  - "node_modules/string_decoder/**"
-  - "node_modules/strip-json-comments/**"
-  - "node_modules/tar-fs/**"
-  - "node_modules/tar-stream/**"
   - "node_modules/tiny-typed-emitter/**"
-  - "node_modules/tunnel-agent/**"
   - "node_modules/universalify/**"
-  - "node_modules/util-deprecate/**"
-  - "node_modules/wrappy/**"
   - "!**/*.map"
   - "!**/*.d.ts"
   - "!**/*.d.mts"
 
-# Next.js standalone lives on real filesystem (not in asar)
+# Next.js standalone lives on real filesystem (not in asar).
+# scripts/after-pack.js removes the database engines of the other platforms.
 extraResources:
   - from: ".next/standalone"
     to: "standalone"
@@ -87,29 +63,40 @@ extraResources:
       - "!data/**"
       - "!pleper_chrome_extension/**"
       - "!electron/**"
+      - "!tests/**"
       - "!response.json"
       - "!tsconfig.json"
-      - "!node_modules/playwright/**"
-      - "!node_modules/electron/**"
-      - "!node_modules/electron-builder/**"
-      - "!node_modules/@electron/**"
-      - "!node_modules/typescript/**"
-      - "!node_modules/prisma/**"
-      - "!node_modules/@next/swc-linux-*/**"
-      - "!node_modules/@next/swc-win32-*/**"
-      - "!node_modules/@next/swc-darwin-*/**"
+      - "!**/*.db"
+      - "!**/.env*"
+  # electron-builder leaves out a node_modules folder directly below "from",
+  # so it needs an entry of its own.
+  - from: ".next/standalone/node_modules"
+    to: "standalone/node_modules"
+    filter:
+      - "**/*"
+      - "!playwright/**"
+      - "!electron/**"
+      - "!electron-builder/**"
+      - "!@electron/**"
+      - "!typescript/**"
+      - "!prisma/**"
+      - "!sharp/**"
+      - "!@img/**"
+      - "!@next/swc-*/**"
+  # Built by scripts/build-postal-data.js
   - from: "data/postal"
     to: "data/postal"
     filter:
-      - "**/*.json"
-  - from: "prisma/schema.prisma"
-    to: "prisma/schema.prisma"
+      - "*.br"
+      - "_index.json"
 
 asar: true
 asarUnpack:
   - "node_modules/better-sqlite3/**"
   - "node_modules/playwright-core/**"
+  - "electron/dist/server-guard.js"
 
+afterPack: scripts/after-pack.js
 afterSign: scripts/after-sign.js
 
 mac:
@@ -119,6 +106,8 @@ mac:
   # Skip certificate-based signing (no Apple account).
   # Ad-hoc signing is applied via the afterSign hook above.
   identity: null
+  # The Intel build overrides this with a name that ends in -intel
+  # (see .github/workflows/build-desktop.yml and electron/updater.ts).
   artifactName: "GBP-Rank-Tracker-${version}.${ext}"
 
 win:
@@ -140,7 +129,40 @@ linux:
     - target: AppImage
       arch:
         - x64
+    - target: deb
+      arch:
+        - x64
   category: Office
+  synopsis: Local SEO rank tracking on Google Maps
+  description: Tracks where a business ranks on Google Maps across a grid of locations and analyses its reviews. All data stays on this computer.
+  executableName: gbp-rank-tracker
+  syncDesktopName: true
+  maintainer: Danish Fareed <danishfareed@users.noreply.github.com>
+  vendor: Danish Fareed
+  # One file per size: menus do not look for a 1024 pixel icon
+  icon: build-resources/icons
+  artifactName: "GBP-Rank-Tracker-${version}.${ext}"
+
+deb:
+  packageName: gbp-rank-tracker
+  # The defaults of electron-builder plus what the browser for scans needs
+  depends:
+    - libgtk-3-0t64 | libgtk-3-0
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - xdg-utils
+    - libatspi2.0-0t64 | libatspi2.0-0
+    - libuuid1
+    - libsecret-1-0
+    - libgbm1
+    - libasound2t64 | libasound2
+
+# This AppImage launcher starts the app without Chromium's own sandbox on
+# systems that forbid it (Ubuntu 24.04 and later); the older one just fails.
+toolsets:
+  appimage: "1.0.3"
 
 publish:
   provider: github

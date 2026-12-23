@@ -1,7 +1,7 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Inter } from "next/font/google";
 import "./globals.css";
-import { Sidebar } from "@/components/layout/Sidebar";
+import { ClientLayout } from "@/components/layout/ClientLayout";
 
 const inter = Inter({
     subsets: ["latin"],
@@ -10,18 +10,20 @@ const inter = Inter({
 
 export const metadata: Metadata = {
     title: "GBP Rank Tracker - Local SEO Tools",
-    description: "Enterprise grade local SEO tracking",
+    description: "Track Google Maps rankings across a grid of locations and analyse reviews",
     manifest: "/manifest.json",
-    themeColor: "#2563eb",
     appleWebApp: {
         capable: true,
         statusBarStyle: "default",
         title: "GBP Rank Tracker",
     },
-    viewport: "width=device-width, initial-scale=1, maximum-scale=1, user-scalable=0",
 };
 
-import { ClientLayout } from "@/components/layout/ClientLayout";
+export const viewport: Viewport = {
+    width: "device-width",
+    initialScale: 1,
+    themeColor: "#2563eb",
+};
 
 export default function RootLayout({
     children,
@@ -29,8 +31,8 @@ export default function RootLayout({
     children: React.ReactNode;
 }>) {
     return (
-        <html lang="en">
-            <body className={`${inter.variable} font-sans antialiased text-gray-900 bg-gray-50`}>
+        <html lang="en" className={inter.variable}>
+            <body className="font-sans antialiased text-gray-900 bg-gray-50">
                 <ClientLayout>
                     {children}
                 </ClientLayout>
